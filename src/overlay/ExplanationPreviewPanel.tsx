@@ -1,13 +1,16 @@
 import { useEffect, useState, type AnimationEventHandler } from "react";
 
 import type { ExplanationLoadState } from "./explanationState";
+import type { UiLanguage } from "../shared/types";
+import { uiCopy } from "../shared/i18n";
 import { MathText } from "./MathText";
-import { CloseIcon, CopyIcon, RetryIcon } from "./OverlayIcons";
+import { CollapseIcon, CopyIcon, RetryIcon } from "./OverlayIcons";
 
 export type ExplanationPanelPhase = "revealing" | "open" | "closing";
 
 interface ExplanationPreviewPanelProps {
   phase: ExplanationPanelPhase;
+  language?: UiLanguage;
   loadState: ExplanationLoadState;
   copied: boolean;
   copyFailed: boolean;
@@ -19,6 +22,7 @@ interface ExplanationPreviewPanelProps {
 
 export function ExplanationPreviewPanel({
   phase,
+  language = "zh-CN",
   loadState,
   copied,
   copyFailed,
@@ -27,6 +31,7 @@ export function ExplanationPreviewPanel({
   onClose,
   onAnimationEnd,
 }: ExplanationPreviewPanelProps) {
+  const copy = uiCopy(language).explanation;
   const [waitingLonger, setWaitingLonger] = useState(false);
   useEffect(() => {
     setWaitingLonger(false);
@@ -36,19 +41,24 @@ export function ExplanationPreviewPanel({
   }, [loadState]);
 
   const ready = loadState.status === "ready" && loadState.content !== null;
+  const streaming = loadState.status === "streaming" && loadState.content !== null;
+  const hasContent = (ready || streaming) && loadState.content !== null;
 
   return (
     <aside
       id="explanation-panel"
-      className={`explanation-panel ${phase}`}
-      aria-label="详细解释"
-      aria-busy={loadState.status === "loading"}
+      className={`explanation-panel ${phase} ${streaming ? "streaming" : ""}`}
+      aria-label={copy.ariaLabel}
+      aria-busy={loadState.status === "loading" || streaming}
       onAnimationEnd={onAnimationEnd}
     >
       <header className="explanation-header">
         <span className="explanation-heading">
-          <span className="explanation-heading-dot" aria-hidden="true" />
-          详细解释
+          <span
+            className={`explanation-heading-dot ${streaming ? "streaming" : ""}`}
+            aria-hidden="true"
+          />
+          {streaming ? copy.generating : copy.title}
         </span>
         <div className="explanation-tools">
           <button
@@ -59,9 +69,15 @@ export function ExplanationPreviewPanel({
             disabled={!ready}
             onClick={onCopy}
             aria-label={
-              copied ? "已复制" : copyFailed ? "复制失败" : "复制详细解释"
+              copied ? copy.copied : copyFailed ? copy.copyFailed : copy.copyAria
             }
-            title={copied ? "已复制" : copyFailed ? "复制失败" : "复制解释"}
+            title={
+              copied
+                ? copy.copied
+                : copyFailed
+                  ? copy.copyFailed
+                  : copy.copyTitle
+            }
           >
             <CopyIcon confirmed={copied} failed={copyFailed} />
           </button>
@@ -69,10 +85,10 @@ export function ExplanationPreviewPanel({
             className="overlay-icon-button close-button"
             type="button"
             onClick={onClose}
-            aria-label="关闭详细解释"
-            title="关闭"
+            aria-label={copy.closeAria}
+            title={copy.closeTitle}
           >
-            <CloseIcon />
+            <CollapseIcon />
           </button>
         </div>
       </header>
@@ -80,30 +96,31 @@ export function ExplanationPreviewPanel({
       {loadState.status === "loading" && (
         <div className="explanation-content explanation-feedback" role="status">
           <span className="explanation-loading-dot" aria-hidden="true" />
-          <span>{waitingLonger ? "仍在生成解释，可随时关闭" : "正在理解选中内容，请稍候…"}</span>
+          <span>{waitingLonger ? copy.loadingLonger : copy.loading}</span>
         </div>
       )}
 
       {loadState.status === "error" && (
         <div className="explanation-content explanation-feedback" role="alert">
-          <p>{loadState.errorMessage ?? "暂时无法生成解释"}</p>
+          <p>{loadState.errorMessage ?? copy.fallbackError}</p>
           <button
             className="overlay-icon-button explanation-retry-button"
             type="button"
             onClick={onRetry}
-            aria-label="重新生成解释"
-            title="重新解释"
+            aria-label={copy.retryAria}
+            title={copy.retryTitle}
           >
             <RetryIcon />
           </button>
         </div>
       )}
 
-      {ready && loadState.content && (
+      {hasContent && loadState.content && (
         <div className="explanation-content">
           <section className="explanation-section">
             <p>
               <MathText text={loadState.content.coreExplanation} />
+              {streaming && <span className="streaming-caret" aria-hidden="true" />}
             </p>
             {loadState.content.caveat && (
               <p className="explanation-caveat">
@@ -114,7 +131,7 @@ export function ExplanationPreviewPanel({
 
           {loadState.content.keyConcepts.length > 0 && (
             <section className="explanation-section">
-              <h3>关键概念</h3>
+              <h3>{copy.keyConcepts}</h3>
               <dl className="explanation-terms">
                 {loadState.content.keyConcepts.map((term, index) => (
                   <div key={`${index}-${term.term}`}>
@@ -136,8 +153,6 @@ export function ExplanationPreviewPanel({
               </dl>
             </section>
           )}
-
-
         </div>
       )}
     </aside>

@@ -8,11 +8,14 @@ export type MotionPhase =
   | "settled"
   | "dismissing";
 
+export type RevealMode = "morph" | "unfurl";
+
 export type DismissReason = "automatic" | "manual";
 
 export type MotionState = {
   requestId: number;
   phase: MotionPhase;
+  revealMode: RevealMode;
   loadingGeometry: WindowGeometry | null;
   dismissReason: DismissReason | null;
 };
@@ -24,6 +27,7 @@ export type MotionEvent =
       requestId: number;
       loadingGeometry: WindowGeometry | null;
     }
+  | { type: "prepare-unfurl"; requestId: number }
   | { type: "settle-immediately"; requestId: number }
   | { type: "reveal"; requestId: number }
   | { type: "settle"; requestId: number }
@@ -38,6 +42,7 @@ export type MotionEvent =
 export const initialMotionState: MotionState = {
   requestId: 0,
   phase: "idle",
+  revealMode: "morph",
   loadingGeometry: null,
   dismissReason: null,
 };
@@ -51,6 +56,21 @@ export function reduceMotionState(
     return {
       requestId: event.requestId,
       phase: "loading",
+      revealMode: "morph",
+      loadingGeometry: null,
+      dismissReason: null,
+    };
+  }
+
+  if (event.type === "prepare-unfurl") {
+    if (event.requestId < state.requestId) return state;
+    if (event.requestId === state.requestId && state.phase === "dismissing") {
+      return state;
+    }
+    return {
+      requestId: event.requestId,
+      phase: "preparing",
+      revealMode: "unfurl",
       loadingGeometry: null,
       dismissReason: null,
     };
@@ -64,6 +84,7 @@ export function reduceMotionState(
       return {
         requestId: event.requestId,
         phase: "settled",
+        revealMode: "unfurl",
         loadingGeometry: null,
         dismissReason: null,
       };
@@ -77,6 +98,7 @@ export function reduceMotionState(
       return {
         ...state,
         phase: "preparing",
+        revealMode: "morph",
         loadingGeometry: event.loadingGeometry,
         dismissReason: null,
       };

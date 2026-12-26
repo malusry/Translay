@@ -160,6 +160,37 @@ pub(crate) fn clamp_overlay_position(
     }
 }
 
+pub(crate) fn preserve_overlay_position(
+    current_x: i32,
+    current_y: i32,
+    current_height: i32,
+    anchor: ScreenRect,
+    work_area: ScreenRect,
+    overlay_width: i32,
+    overlay_height: i32,
+    manually_positioned: bool,
+) -> OverlayPlacement {
+    // When the overlay was automatically anchored above a bottom-edge selection,
+    // keep its bottom edge anchored so taller content or explanation grows upward
+    // instead of covering the selected text underneath.
+    let anchored_above =
+        !manually_positioned && current_y.saturating_add(current_height) <= anchor.top;
+    let target_y = if anchored_above {
+        current_y
+            .saturating_add(current_height)
+            .saturating_sub(overlay_height)
+    } else {
+        current_y
+    };
+    clamp_overlay_position(
+        current_x,
+        target_y,
+        work_area,
+        overlay_width,
+        overlay_height,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OverlayLogicalSize {
     pub(crate) width: i32,
@@ -170,31 +201,60 @@ pub(crate) fn overlay_logical_size(
     payload: &CapturePayload,
     maximum_width: i32,
 ) -> OverlayLogicalSize {
+    let english = payload.ui_language.is_english();
     if payload.phase == CapturePhase::CaptureFailed
         && payload.error_code.as_deref() == Some("NO_TEXT_SELECTED")
     {
         return OverlayLogicalSize {
-            width: 188.min(maximum_width.max(1)),
-            height: 88,
+            width: if english { 178 } else { 164 }.min(maximum_width.max(1)),
+            height: 66,
         };
     }
+    let loading_width = if english {
+        OVERLAY_LOADING_WIDTH + 20
+    } else {
+        OVERLAY_LOADING_WIDTH
+    };
     let maximum_width = maximum_width
         .max(OVERLAY_MIN_WIDTH)
         .min(OVERLAY_RESULT_MAX_WIDTH);
     match payload.phase {
-        CapturePhase::Capturing | CapturePhase::Translating => OverlayLogicalSize {
-            width: OVERLAY_LOADING_WIDTH.min(maximum_width),
+        CapturePhase::Capturing | CapturePhase::Thinking => OverlayLogicalSize {
+            width: loading_width.min(maximum_width),
             height: OVERLAY_LOADING_HEIGHT,
         },
+        CapturePhase::LoadingModel => OverlayLogicalSize {
+            width: (loading_width + 22).min(maximum_width),
+            height: OVERLAY_LOADING_HEIGHT,
+        },
+        CapturePhase::Translating if payload.text.trim().is_empty() => OverlayLogicalSize {
+            width: loading_width.min(maximum_width),
+            height: OVERLAY_LOADING_HEIGHT,
+        },
+        CapturePhase::Translating => {
+            let text_width = estimated_line_width(&payload.text);
+            let width = if payload.text.chars().count() >= 20 || payload.text.contains('\n') {
+                maximum_width
+            } else {
+                (text_width + 28).clamp(240.min(maximum_width), maximum_width)
+            };
+            let content_width = (width - 20).max(1);
+            let lines = estimated_wrapped_lines(&payload.text, content_width).clamp(1, 10) as i32;
+            OverlayLogicalSize {
+                width,
+                height: (42 + lines * 22)
+                    .clamp(OVERLAY_RESULT_MIN_HEIGHT, OVERLAY_RESULT_MAX_HEIGHT),
+            }
+        }
         CapturePhase::CaptureFailed | CapturePhase::TranslationFailed => {
             let message = payload.error_message.as_deref().unwrap_or_default();
-            let width =
-                (estimated_line_width(message) + 24).clamp(OVERLAY_ERROR_MIN_WIDTH, maximum_width);
-            let content_width = (width - 24).max(1);
+            let width = (estimated_line_width(message) + 24)
+                .clamp(OVERLAY_ERROR_MIN_WIDTH.min(maximum_width), maximum_width);
+            let content_width = (width - 20).max(1);
             let lines = estimated_wrapped_lines(message, content_width).clamp(1, 5) as i32;
             OverlayLogicalSize {
                 width,
-                height: (70 + lines * 22).clamp(94, 190),
+                height: (44 + lines * 21).clamp(OVERLAY_RESULT_MIN_HEIGHT, 168),
             }
         }
         CapturePhase::Translated => {
@@ -214,31 +274,87 @@ pub(crate) fn overlay_logical_size(
                 let explanation_action_width = if payload.success
                     && matches!(payload.translation_mode, Some(TranslationMode::Academic))
                 {
-                    26
+                    24
                 } else {
                     0
                 };
+                let lang_extra = if english { 12 } else { 0 };
+                let min_compact_width =
+                    (OVERLAY_MIN_WIDTH + lang_extra + explanation_action_width).min(maximum_width);
                 return OverlayLogicalSize {
-                    width: (text_width + 156 + explanation_action_width)
-                        .clamp(OVERLAY_MIN_WIDTH, maximum_width),
+                    width: (text_width + 130 + lang_extra + explanation_action_width)
+                        .clamp(min_compact_width, maximum_width),
                     height: OVERLAY_COMPACT_HEIGHT,
                 };
             }
 
-            let width = (text_width + 24).clamp(300, maximum_width);
-            let content_width = (width - 24).max(1);
+            let content_width_est = text_width.max(tone_note.map_or(0, estimated_line_width));
+            let width = (content_width_est + 22).clamp(224.min(maximum_width), maximum_width);
+            let content_width = (width - 20).max(1);
             let lines = estimated_wrapped_lines(&payload.text, content_width).clamp(1, 10) as i32;
             OverlayLogicalSize {
                 width,
-                height: (70
-                    + lines * 23
+                height: (42
+                    + lines * 22
                     + tone_note.map_or(0, |note| {
-                        18 + estimated_wrapped_lines(note, content_width) as i32 * 18
+                        24 + estimated_wrapped_lines(note, content_width) as i32 * 18
                     }))
                 .clamp(OVERLAY_RESULT_MIN_HEIGHT, OVERLAY_RESULT_MAX_HEIGHT),
             }
         }
     }
+}
+
+/// Estimates a closely calibrated card height for long passages transitioning
+/// into streaming past the 3.5s gate, avoiding oversized empty boxes that must
+/// later crop back down.
+pub(crate) fn estimated_streaming_height(source_text: &str, preview: &str) -> i32 {
+    let content_width = (OVERLAY_RESULT_MAX_WIDTH - 20).max(1) as f32;
+    let normalized_source = source_text.replace("\r\n", "\n").replace('\r', "\n");
+    let source_paras: Vec<&str> = normalized_source
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    let mut source_lines: i32 = 0;
+    for para in &source_paras {
+        let mut ascii_count = 0usize;
+        let mut non_ascii_count = 0usize;
+        for ch in para.chars() {
+            if ch == '\n' {
+                continue;
+            }
+            if ch.is_ascii() {
+                ascii_count += 1;
+            } else {
+                non_ascii_count += 1;
+            }
+        }
+        // Calibrated pixel width per character at 13.5px reading font:
+        // - English/Latin -> Chinese compresses (~4.35px output per ASCII source char)
+        // - Chinese -> English expands (~15.6px output per CJK source char)
+        let predicted_px = if ascii_count >= non_ascii_count {
+            ascii_count as f32 * 4.35 + non_ascii_count as f32 * 14.0
+        } else {
+            non_ascii_count as f32 * 15.6 + ascii_count as f32 * 7.2
+        };
+        let explicit_breaks = para.matches('\n').count() as i32;
+        let para_lines = (predicted_px / content_width).ceil().max(1.0) as i32 + explicit_breaks;
+        source_lines += para_lines;
+    }
+    let source_para_gaps = source_paras.len().saturating_sub(1) as i32 * 7;
+    let source_estimated_height = 42 + source_lines.max(1) * 21 + source_para_gaps;
+
+    let preview_lines = estimated_wrapped_lines(preview, content_width as i32) as i32;
+    let preview_para_gaps = preview.matches("\n\n").count() as i32 * 7;
+    // Keep only subtle headroom above the already-rendered preview so we never
+    // over-allocate large empty whitespace that later has to shrink back.
+    let preview_floor_height = 42 + (preview_lines + 1) * 21 + preview_para_gaps;
+
+    source_estimated_height
+        .max(preview_floor_height)
+        .clamp(OVERLAY_RESULT_MIN_HEIGHT, OVERLAY_RESULT_MAX_HEIGHT)
 }
 
 fn estimated_line_width(text: &str) -> i32 {
@@ -251,7 +367,7 @@ fn estimated_line_width(text: &str) -> i32 {
                     } else if character.is_ascii() {
                         7
                     } else {
-                        15
+                        14
                     }
                 })
                 .sum::<i32>()
@@ -314,7 +430,7 @@ mod tests {
         hint.error_code = Some("NO_TEXT_SELECTED".into());
         assert_eq!(auto_hide_delay(&hint), Duration::from_secs(2));
         let size = overlay_logical_size(&hint, 600);
-        assert_eq!((size.width, size.height), (188, 88));
+        assert_eq!((size.width, size.height), (164, 66));
         hint.error_code = Some("CLIPBOARD_TIMEOUT".into());
         assert_eq!(auto_hide_delay(&hint), OVERLAY_MEDIUM_HIDE_DELAY);
     }
@@ -551,6 +667,16 @@ mod tests {
     }
 
     #[test]
+    fn streaming_translating_payload_expands_from_loading_chip() {
+        let mut streaming = payload(28, "正在流式输出的译文内容");
+        streaming.phase = CapturePhase::Translating;
+        streaming.success = false;
+        let size = overlay_logical_size(&streaming, OVERLAY_RESULT_MAX_WIDTH);
+        assert!(size.width >= 200 && size.width <= OVERLAY_RESULT_MAX_WIDTH);
+        assert!(size.height >= OVERLAY_RESULT_MIN_HEIGHT);
+    }
+
+    #[test]
     fn academic_compact_result_reserves_space_for_explanation_action() {
         let conversational = payload(25, "学术模式短译文");
         let mut academic = payload(26, "学术模式短译文");
@@ -559,7 +685,7 @@ mod tests {
         let conversational_size = overlay_logical_size(&conversational, OVERLAY_RESULT_MAX_WIDTH);
         let academic_size = overlay_logical_size(&academic, OVERLAY_RESULT_MAX_WIDTH);
 
-        assert_eq!(academic_size.width, conversational_size.width + 26);
+        assert_eq!(academic_size.width, conversational_size.width + 24);
         assert_eq!(academic_size.height, conversational_size.height);
     }
 
@@ -570,7 +696,12 @@ mod tests {
         daily.tone_note = Some("口语中表示认可对方的判断。".to_owned());
         let annotated = overlay_logical_size(&daily, OVERLAY_RESULT_MAX_WIDTH);
         assert!(annotated.height > compact.height);
-        assert!(annotated.width >= 300);
+        assert!(annotated.width >= 224);
+        // Wider tone note expands width beyond the bare translation width.
+        let mut long_note = payload(29, "好。");
+        long_note.tone_note = Some("口语中表示非常爽快地赞同对方刚才的建议。".to_owned());
+        let long_note_size = overlay_logical_size(&long_note, OVERLAY_RESULT_MAX_WIDTH);
+        assert!(long_note_size.width > annotated.width);
         daily.translation_mode = Some(TranslationMode::Academic);
         let academic_with_note = overlay_logical_size(&daily, OVERLAY_RESULT_MAX_WIDTH);
         daily.tone_note = None;
@@ -578,6 +709,24 @@ mod tests {
             academic_with_note,
             overlay_logical_size(&daily, OVERLAY_RESULT_MAX_WIDTH)
         );
+    }
+
+    #[test]
+    fn overlay_anchored_above_selection_grows_upward_without_covering_text() {
+        let selection = ScreenRect {
+            left: 500,
+            top: 900,
+            right: 760,
+            bottom: 930,
+        };
+        // Currently placed above selection at y=800 with height=92 (bottom=892 <= 900).
+        let grown = preserve_overlay_position(500, 800, 92, selection, WORK, 380, 260, false);
+        assert_eq!(grown, OverlayPlacement { x: 500, y: 632 });
+        assert!(grown.y + 260 <= selection.top);
+
+        // Manually dragged overlays keep their top edge even when above selection.
+        let manual = preserve_overlay_position(500, 800, 92, selection, WORK, 380, 260, true);
+        assert_eq!(manual, OverlayPlacement { x: 500, y: 780 });
     }
 
     #[test]
@@ -589,7 +738,7 @@ mod tests {
 
         let size = overlay_logical_size(&dictionary, OVERLAY_RESULT_MAX_WIDTH);
 
-        assert_eq!(size.height, 185);
+        assert_eq!(size.height, 152);
         assert!(size.height > OVERLAY_COMPACT_HEIGHT);
         assert!(size.height <= OVERLAY_RESULT_MAX_HEIGHT);
     }
@@ -691,6 +840,45 @@ mod tests {
         assert!(clock.should_hide(left_again + Duration::from_millis(500), false));
     }
 
+    #[test]
+    fn english_ui_widens_loading_and_compact_chips_without_inflating_height() {
+        let mut loading_en = payload(30, "");
+        loading_en.phase = CapturePhase::Translating;
+        loading_en.ui_language = crate::model_config::UiLanguage::En;
+        assert_eq!(
+            overlay_logical_size(&loading_en, OVERLAY_RESULT_MAX_WIDTH),
+            OverlayLogicalSize {
+                width: OVERLAY_LOADING_WIDTH + 20,
+                height: OVERLAY_LOADING_HEIGHT,
+            }
+        );
+
+        let zh = payload(31, "short");
+        let mut en = payload(32, "short");
+        en.ui_language = crate::model_config::UiLanguage::En;
+        let zh_size = overlay_logical_size(&zh, OVERLAY_RESULT_MAX_WIDTH);
+        let en_size = overlay_logical_size(&en, OVERLAY_RESULT_MAX_WIDTH);
+        assert_eq!(en_size.width, zh_size.width + 12);
+        assert_eq!(en_size.height, zh_size.height);
+    }
+
+    #[test]
+    fn calibrated_streaming_height_tracks_english_and_chinese_passages_tightly() {
+        let short_en = "Attention is a mechanism that maps a query and a set of key-value pairs to an output, where the query, keys, values, and output are all vectors.";
+        let short_est = estimated_streaming_height(short_en, "注意力是一种将查询和一组键值对");
+        // 2-line Chinese translation (~84px): must not bloat to 140px+.
+        assert!((80..=112).contains(&short_est), "short_est={short_est}");
+
+        let multi_para = "I just finished my first FSD V15.2 pure voice drive, feels like the future.\n\"Hey Grok, drive to the grocery store.\"\n\nThen Grok started driving, backed out of the driveway, and a few minutes later we pulled into IGA.\n\nWe are living in the future.";
+        let multi_est =
+            estimated_streaming_height(multi_para, "我刚刚完成了我的第一次 FSD V15.2 纯语音驾驶");
+        assert!((140..=210).contains(&multi_est), "multi_est={multi_est}");
+
+        let zh_long = "当阅读包含大量专业术语与公式的学术论文时，局部邻近上下文结合全局论文简报能够显著提升译文的术语一致性，并减少跨段落指代消歧带来的语义偏差。";
+        let zh_est = estimated_streaming_height(zh_long, "When reading academic papers");
+        assert!((100..=165).contains(&zh_est), "zh_est={zh_est}");
+    }
+
     fn payload(request_id: u64, text: &str) -> CapturePayload {
         CapturePayload {
             request_id,
@@ -710,6 +898,7 @@ mod tests {
             language_profile: Some(crate::translation::LanguageProfile::analyze(text)),
             translation_mode: Some(crate::translation::TranslationMode::Conversational),
             tone_note: None,
+            ui_language: crate::model_config::UiLanguage::ZhCn,
         }
     }
 }

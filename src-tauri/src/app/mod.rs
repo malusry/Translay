@@ -151,12 +151,29 @@ pub fn run() {
             commands::set_overlay_hovered,
             commands::fit_overlay_height,
             commands::retry_capture,
+            commands::retranslate_with_mode,
+            commands::begin_overlay_drag,
+            commands::update_overlay_drag,
+            commands::end_overlay_drag,
             commands::translate_detected_selection,
             commands::copy_translation,
             commands::explain_translation,
             commands::cancel_explanation,
             commands::detect_active_local_model,
+            commands::detect_local_llama_server,
+            commands::get_llama_runtime_status,
+            commands::inspect_local_gguf_file,
+            commands::scan_local_gguf_directory,
+            commands::save_local_llama_config,
+            commands::start_local_llama,
+            commands::stop_local_llama,
+            commands::pick_llama_server_file,
+            commands::pick_gguf_model_file,
+            commands::pick_gguf_model_directory,
+            commands::resolve_dropped_local_path,
             commands::get_model_config,
+            commands::get_ui_language,
+            commands::set_ui_language,
             commands::get_model_api_key_status,
             commands::save_model_provider_config,
             commands::activate_model_backend,
@@ -212,11 +229,17 @@ pub fn run() {
                     "legacy API key could not be migrated to its provider scope"
                 );
             }
-            let translation_service =
-                TranslationService::new(config_store.clone(), credential_store.clone());
+            let llama_runtime = crate::llama_runtime::LlamaRuntime::default();
+            llama_runtime.attach_app(app.handle().clone());
+            let translation_service = TranslationService::new_with_llama(
+                config_store.clone(),
+                credential_store.clone(),
+                llama_runtime.clone(),
+            );
             setup_selection_button.initialize_enabled(config_store.get().selection_icon_enabled);
             app.manage(config_store);
             app.manage(credential_store);
+            app.manage(llama_runtime);
             app.manage(translation_service);
 
             setup_coordinator
@@ -284,6 +307,9 @@ pub fn run() {
     app.run(move |handle, event| match event {
         tauri::RunEvent::Exit => {
             tray::stop_clicks(handle);
+            if let Some(llama) = handle.try_state::<crate::llama_runtime::LlamaRuntime>() {
+                let _ = llama.stop_now();
+            }
             handle.state::<windows::SettingsWindow>().stop();
             handle.state::<tray_menu::TrayMenu>().stop();
             selection_button.stop(handle);

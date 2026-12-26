@@ -14,10 +14,14 @@ export interface LanguageProfile {
 
 export type TranslationMode = "conversational" | "academic";
 
+export type UiLanguage = "zh-CN" | "en";
+
 // Frontend payload contract emitted by the Rust capture pipeline.
 export type CapturePhase =
   | "waiting"
   | "capturing"
+  | "loadingModel"
+  | "thinking"
   | "translating"
   | "translated"
   | "captureFailed"
@@ -41,6 +45,7 @@ export interface CapturePayload {
   languageProfile: LanguageProfile | null;
   translationMode: TranslationMode | null;
   toneNote?: string | null;
+  uiLanguage?: UiLanguage;
 }
 
 export interface ExplanationTerm {

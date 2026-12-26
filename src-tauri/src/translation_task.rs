@@ -7,8 +7,8 @@ use crate::{
     capture_session::{CaptureRequest, CaptureSession},
     foreground_context::ForegroundContext,
     model_config::ModelConfig,
-    models::{CapturePayload, CapturePhase, CapturedSelection},
-    translation::{ContentType, TranslationRequest},
+    models::{CapturePayload, CapturePhase, CapturedSelection, ScreenRect},
+    translation::{ContentType, TranslationMode, TranslationRequest},
 };
 
 pub enum TriggerAction {
@@ -28,6 +28,15 @@ pub enum RetryAction {
     Translate(CaptureRequest, TranslationRequest),
 }
 
+pub struct RetranslateSource {
+    pub request: CaptureRequest,
+    pub translation: TranslationRequest,
+    pub context: ForegroundContext,
+    pub selection_rect: Option<ScreenRect>,
+    pub raw_context_before: Option<String>,
+    pub raw_context_after: Option<String>,
+}
+
 #[derive(Default)]
 pub struct TranslationTask {
     sessions: CaptureSession,
@@ -41,6 +50,9 @@ struct ActiveTranslation {
     source: TranslationRequest,
     config: ModelConfig,
     context: ForegroundContext,
+    selection_rect: Option<ScreenRect>,
+    raw_context_before: Option<String>,
+    raw_context_after: Option<String>,
 }
 
 impl ActiveTranslation {
@@ -92,7 +104,12 @@ impl TranslationTask {
 
     pub fn trigger(&mut self, latest: Option<&CapturePayload>) -> TriggerAction {
         if self.active_for(latest).is_some()
-            && latest.is_some_and(|payload| payload.phase == CapturePhase::Translating)
+            && latest.is_some_and(|payload| {
+                matches!(
+                    payload.phase,
+                    CapturePhase::LoadingModel | CapturePhase::Thinking | CapturePhase::Translating
+                )
+            })
         {
             TriggerAction::Probe(self.probes.begin())
         } else {
@@ -113,8 +130,12 @@ impl TranslationTask {
         let duplicate = self.active_for(latest).is_some_and(|active| {
             active.matches(selection, config)
                 && latest.is_some_and(|payload| {
-                    payload.phase == CapturePhase::Translating
-                        || (probe.is_some() && payload.phase == CapturePhase::Translated)
+                    matches!(
+                        payload.phase,
+                        CapturePhase::LoadingModel
+                            | CapturePhase::Thinking
+                            | CapturePhase::Translating
+                    ) || (probe.is_some() && payload.phase == CapturePhase::Translated)
                 })
         });
         self.probes.cancel_current();
@@ -125,6 +146,7 @@ impl TranslationTask {
         }
     }
 
+    #[cfg(test)]
     pub fn started(
         &mut self,
         request: &CaptureRequest,
@@ -132,14 +154,77 @@ impl TranslationTask {
         config: ModelConfig,
         context: ForegroundContext,
     ) {
+        let raw_before = source.context_before.clone();
+        let raw_after = source.context_after.clone();
+        self.started_with_metadata(
+            request, source, config, context, None, raw_before, raw_after,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn started_with_metadata(
+        &mut self,
+        request: &CaptureRequest,
+        source: TranslationRequest,
+        config: ModelConfig,
+        context: ForegroundContext,
+        selection_rect: Option<ScreenRect>,
+        raw_context_before: Option<String>,
+        raw_context_after: Option<String>,
+    ) {
         if self.is_current(request) {
             self.active = Some(ActiveTranslation {
                 request: request.clone(),
                 source,
                 config,
                 context,
+                selection_rect,
+                raw_context_before,
+                raw_context_after,
             });
         }
+    }
+
+    pub fn retranslate_with_mode(
+        &mut self,
+        request_id: u64,
+        mode: TranslationMode,
+        latest: Option<&CapturePayload>,
+    ) -> Result<Option<RetranslateSource>, &'static str> {
+        let Some(payload) = latest.filter(|payload| payload.request_id == request_id) else {
+            return Ok(None);
+        };
+        if !matches!(
+            payload.phase,
+            CapturePhase::Translated | CapturePhase::TranslationFailed
+        ) {
+            return Ok(None);
+        }
+        let Some(active) = self
+            .active
+            .as_ref()
+            .filter(|active| active.request.id == request_id)
+        else {
+            return Err("原文已不可用，请重新选择文字");
+        };
+        let source_text = active.source.source_text.clone();
+        let application = active.source.application.clone();
+        let content_type = active.source.content_type;
+        let context = active.context.clone();
+        let selection_rect = active.selection_rect.or(payload.selection_rect);
+        let raw_before = active.raw_context_before.clone();
+        let raw_after = active.raw_context_after.clone();
+        let translation = TranslationRequest::new(source_text, mode, application, content_type)
+            .with_academic_context(raw_before.clone(), raw_after.clone());
+        let next_request = self.begin();
+        Ok(Some(RetranslateSource {
+            request: next_request,
+            translation,
+            context,
+            selection_rect,
+            raw_context_before: raw_before,
+            raw_context_after: raw_after,
+        }))
     }
 
     /// Validate again at the commit boundary. A late failure must not replace
@@ -243,6 +328,7 @@ mod tests {
             language_profile: None,
             translation_mode: Some(TranslationMode::Academic),
             tone_note: None,
+            ui_language: crate::model_config::UiLanguage::ZhCn,
         }
     }
 
@@ -626,5 +712,54 @@ mod tests {
         h.complete(&current, &source, Err(()));
         assert_eq!((h.starts.len(), h.loading, h.commits), (1, 1, 1));
         assert!(h.task.retry_source.is_none());
+    }
+
+    #[test]
+    fn retranslate_with_mode_switches_target_mode_and_restores_academic_context() {
+        let mut h = Harness::default();
+        let selected = selection("original");
+        let first = h.first(&selected, &config());
+        let source = h.starts[0].clone();
+        h.complete(&first, &source, Ok("学术译文"));
+
+        let switched = h
+            .task
+            .retranslate_with_mode(
+                first.id,
+                TranslationMode::Conversational,
+                h.display.get().as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(switched.translation.mode, TranslationMode::Conversational);
+        assert_eq!(switched.translation.source_text, "original");
+        assert!(switched.translation.context_before.is_none());
+        assert_eq!(switched.raw_context_before.as_deref(), Some("Before"));
+        assert_eq!(switched.raw_context_after.as_deref(), Some("After"));
+
+        h.task.started_with_metadata(
+            &switched.request,
+            switched.translation.clone(),
+            config(),
+            switched.context.clone(),
+            switched.selection_rect,
+            switched.raw_context_before.clone(),
+            switched.raw_context_after.clone(),
+        );
+        h.display
+            .store(payload(switched.request.id, CapturePhase::Translated));
+
+        let back = h
+            .task
+            .retranslate_with_mode(
+                switched.request.id,
+                TranslationMode::Academic,
+                h.display.get().as_ref(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(back.translation.mode, TranslationMode::Academic);
+        assert_eq!(back.translation.context_before.as_deref(), Some("Before"));
+        assert_eq!(back.translation.context_after.as_deref(), Some("After"));
     }
 }

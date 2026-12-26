@@ -1,6 +1,7 @@
 import {
   useLayoutEffect,
   useRef,
+  useState,
   type FormEvent,
   type FocusEvent,
   type MouseEvent,
@@ -11,7 +12,9 @@ import type {
   ModelBackend,
   ModelConfigView,
   TranslationMode,
+  UiLanguage,
 } from "./modelSettings";
+import { presetDisplayLabel, uiCopy } from "../shared/i18n";
 import type {
   ConnectionHealth,
   ProviderPortalPreset,
@@ -20,7 +23,12 @@ import type {
 import {
   apiProviderPresets,
   localProviderPresets,
+  providerPresetForConfig,
 } from "./settingsState";
+import {
+  NativeLocalPanel,
+  type NativeLocalPanelProps,
+} from "./NativeLocalPanel";
 import translayWordmark from "../../assets/brand/folded-ribbon/wordmark.svg?no-inline";
 
 export type SettingsSection = "translation" | "model";
@@ -37,8 +45,10 @@ export interface SettingsViewProps {
   notice?: ReactNode;
   translationExtras?: ReactNode;
   modelSourceDescription?: string;
+  language?: UiLanguage;
   section: SettingsSection;
   config: ModelConfigView;
+  activePreset?: ProviderPreset;
   activeHealth: ConnectionHealth;
   activeSummary: string;
   reasoningDescription: string;
@@ -60,6 +70,7 @@ export interface SettingsViewProps {
   onSubmit: (event: FormEvent) => void;
   onSelectMode: (mode: TranslationMode) => void;
   onToggleReasoning: () => void;
+  onToggleLanguage?: () => void;
   onSelectBackend: (backend: ModelBackend) => void;
   onSelectProviderPreset: (preset: ProviderPreset) => void;
   onOpenProviderPortal: (preset: ProviderPortalPreset) => void;
@@ -75,37 +86,10 @@ export interface SettingsViewProps {
   onSetTimeoutSeconds: (seconds: number) => void;
   onTestConnection: () => void;
   onClearApiKey: () => void;
-}
-
-function SaveButtonBorder() {
-  return (
-    <svg
-      className="save-button-border"
-      viewBox="0 0 74 28"
-      preserveAspectRatio="none"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <defs>
-        <linearGradient id="settings-save-border-gradient" x1="0" y1="0" x2="1" y2="1">
-          <stop className="save-border-sage" offset="0" />
-          <stop className="save-border-blend" offset="0.42" />
-          <stop className="save-border-purple" offset="0.76" />
-          <stop className="save-border-purple" offset="1" />
-        </linearGradient>
-      </defs>
-      <rect
-        x="0.5"
-        y="0.5"
-        width="73"
-        height="27"
-        rx="6.5"
-        fill="none"
-        stroke="url(#settings-save-border-gradient)"
-        strokeWidth="1"
-      />
-    </svg>
-  );
+  nativeLocal?: Omit<
+    NativeLocalPanelProps,
+    "language" | "readOnly" | "loaded" | "connectionStatus" | "onTestConnection"
+  >;
 }
 
 function SaveStatusIcon({ saving }: { saving: boolean }) {
@@ -120,25 +104,13 @@ function SaveStatusIcon({ saving }: { saving: boolean }) {
   );
 }
 
-function ConnectionButtonBorder() {
-  return (
-    <svg className="connection-button-border" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <defs>
-        <linearGradient id="settings-connection-border-gradient" x1="0" y1="0" x2="1" y2="1">
-          <stop className="connection-border-sage" offset="0" />
-          <stop className="connection-border-blend" offset="0.42" />
-          <stop className="connection-border-purple" offset="0.76" />
-          <stop className="connection-border-purple" offset="1" />
-        </linearGradient>
-      </defs>
-      <circle cx="16" cy="16" r="15.5" fill="none" stroke="url(#settings-connection-border-gradient)" strokeWidth="1" />
-    </svg>
-  );
-}
-
 function ConnectionIcon({ health }: { health: ConnectionHealth }) {
   return (
-    <svg className="connection-status-icon" viewBox="0 0 20 20" aria-hidden="true">
+    <svg
+      className="connection-status-icon"
+      viewBox="0 0 20 20"
+      aria-hidden="true"
+    >
       {health === "working" ? (
         <circle className="connection-test-spinner" cx="10" cy="10" r="5.6" />
       ) : health === "success" ? (
@@ -159,6 +131,28 @@ function ConnectionIcon({ health }: { health: ConnectionHealth }) {
           <path d="m7.4 12.6 5.2-5.2" />
         </>
       )}
+    </svg>
+  );
+}
+
+function ExternalPortalIcon() {
+  return (
+    <svg viewBox="0 0 16 16" aria-hidden="true">
+      <path d="M6.5 3.5H4a1.5 1.5 0 0 0-1.5 1.5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9.5" />
+      <path d="M9.5 2.5h4v4" />
+      <path d="M8 8 13.5 2.5" />
+    </svg>
+  );
+}
+
+function ChevronIcon({ open }: { open: boolean }) {
+  return (
+    <svg
+      className={`advanced-chevron ${open ? "open" : ""}`}
+      viewBox="0 0 16 16"
+      aria-hidden="true"
+    >
+      <path d="m4.5 6.2 3.5 3.6 3.5-3.6" />
     </svg>
   );
 }
@@ -191,11 +185,16 @@ function ModeChoice({
       const style = getComputedStyle(button);
       const borderLeft = parseFloat(style.borderLeftWidth);
       const borderTop = parseFloat(style.borderTopWidth);
-      const width = card.width - borderLeft - parseFloat(style.borderRightWidth);
-      const height = card.height - borderTop - parseFloat(style.borderBottomWidth);
+      const width =
+        card.width - borderLeft - parseFloat(style.borderRightWidth);
+      const height =
+        card.height - borderTop - parseFloat(style.borderBottomWidth);
       const x = circle.left + circle.width / 2 - card.left - borderLeft;
       const y = circle.top + circle.height / 2 - card.top - borderTop;
-      const distance = Math.hypot(Math.max(x, width - x), Math.max(y, height - y));
+      const distance = Math.hypot(
+        Math.max(x, width - x),
+        Math.max(y, height - y),
+      );
       wash.style.setProperty("--mode-wash-x", `${x}px`);
       wash.style.setProperty("--mode-wash-y", `${y}px`);
       // The feathered edge ends at 86%; keep the rounded card fully covered.
@@ -214,7 +213,9 @@ function ModeChoice({
     <button
       ref={buttonRef}
       type="button"
-      className={`${mode === "conversational" ? "daily-mode" : "study-mode"} ${active ? "active" : ""}`}
+      className={`${mode === "conversational" ? "daily-mode" : "study-mode"} ${
+        active ? "active" : ""
+      }`}
       onClick={() => onSelect(mode)}
       disabled={disabled}
       aria-pressed={active}
@@ -244,9 +245,11 @@ export function SettingsView({
   readOnly = false,
   notice,
   translationExtras,
-  modelSourceDescription = "选择后立即切换当前模型来源",
+  modelSourceDescription,
+  language = "zh-CN",
   section,
   config,
+  activePreset,
   activeHealth,
   activeSummary,
   reasoningDescription,
@@ -268,6 +271,7 @@ export function SettingsView({
   onSubmit,
   onSelectMode,
   onToggleReasoning,
+  onToggleLanguage,
   onSelectBackend,
   onSelectProviderPreset,
   onOpenProviderPortal,
@@ -279,18 +283,33 @@ export function SettingsView({
   onSetTimeoutSeconds,
   onTestConnection,
   onClearApiKey,
+  nativeLocal,
 }: SettingsViewProps) {
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const copy = uiCopy(language).settings;
   const endpoint = config[config.backend];
   const customChrome = windowChrome === "custom";
+  const resolvedPreset = activePreset ?? providerPresetForConfig(config);
+  const currentPresets =
+    config.backend === "api" ? apiProviderPresets : localProviderPresets;
+  const activePresetMeta =
+    resolvedPreset === "custom"
+      ? null
+      : (currentPresets.find((preset) => preset.id === resolvedPreset) ?? null);
+  const portalName =
+    config.backend === "api" ? copy.portalApiName : copy.portalDocsName;
 
   return (
-    <main className="settings-shell">
+    <main className="settings-shell" data-lang={language}>
       <aside
         className="settings-sidebar"
         data-tauri-drag-region={customChrome || undefined}
         onMouseDown={customChrome ? onWindowMouseDown : undefined}
       >
-        <div className="sidebar-brand" data-tauri-drag-region={customChrome || undefined}>
+        <div
+          className="sidebar-brand"
+          data-tauri-drag-region={customChrome || undefined}
+        >
           <img
             className="brand-wordmark"
             src={translayWordmark}
@@ -298,7 +317,7 @@ export function SettingsView({
             data-tauri-drag-region={customChrome || undefined}
           />
         </div>
-        <nav className="settings-nav" aria-label="设置分类">
+        <nav className="settings-nav" aria-label={copy.navAria}>
           <button
             type="button"
             className={`translation-nav ${
@@ -306,14 +325,14 @@ export function SettingsView({
             }`}
             onClick={() => onSelectSection("translation")}
           >
-            翻译
+            {copy.translation}
           </button>
           <button
             type="button"
             className={`model-nav ${section === "model" ? "active" : ""}`}
             onClick={() => onSelectSection("model")}
           >
-            模型
+            {copy.model}
           </button>
         </nav>
       </aside>
@@ -324,23 +343,30 @@ export function SettingsView({
           data-tauri-drag-region={customChrome || undefined}
           onMouseDown={customChrome ? onWindowMouseDown : undefined}
         >
-          <div className="settings-title" data-tauri-drag-region={customChrome || undefined}>
+          <div
+            className="settings-title"
+            data-tauri-drag-region={customChrome || undefined}
+          >
             <h1
               className={`settings-heading ${section}`}
               data-tauri-drag-region={customChrome || undefined}
             >
-              {section === "translation" ? "翻译" : "模型"}
+              {section === "translation" ? copy.translation : copy.model}
             </h1>
             {section === "translation" ? (
-              <p data-tauri-drag-region={customChrome || undefined}>选择使用场景与模型思考方式</p>
+              <p data-tauri-drag-region={customChrome || undefined}>
+                {copy.translationSubtitle}
+              </p>
             ) : (
               <p
                 className={`active-model-status ${activeHealth}`}
                 data-tauri-drag-region={customChrome || undefined}
-                aria-label={`当前使用 ${activeSummary}`}
+                aria-label={copy.activeUsing(activeSummary)}
               >
                 <span className="connection-dot" aria-hidden="true" />
-                <span data-tauri-drag-region={customChrome || undefined}>{activeSummary}</span>
+                <span data-tauri-drag-region={customChrome || undefined}>
+                  {activeSummary}
+                </span>
               </p>
             )}
           </div>
@@ -350,8 +376,8 @@ export function SettingsView({
                 className="icon-button"
                 type="button"
                 onClick={onMinimize}
-                aria-label="最小化"
-                title="最小化"
+                aria-label={copy.minimize}
+                title={copy.minimize}
               >
                 <span className="minimize-mark" aria-hidden="true" />
               </button>
@@ -359,8 +385,8 @@ export function SettingsView({
                 className="icon-button"
                 type="button"
                 onClick={onClose}
-                aria-label="关闭"
-                title="关闭"
+                aria-label={copy.close}
+                title={copy.close}
               >
                 <span className="close-mark" aria-hidden="true" />
               </button>
@@ -375,28 +401,28 @@ export function SettingsView({
               <div className="panel" aria-labelledby="translation-mode-label">
                 <div className="panel-heading">
                   <div>
-                    <h2 id="translation-mode-label">使用模式</h2>
-                    <p>选择适合当前内容的翻译方式</p>
+                    <h2 id="translation-mode-label">{copy.modeTitle}</h2>
+                    <p>{copy.modeSubtitle}</p>
                   </div>
                 </div>
 
                 <div
                   className="style-options"
-                  aria-label="使用模式"
+                  aria-label={copy.modeTitle}
                   aria-busy={translationSaving}
                 >
                   <ModeChoice
                     mode="conversational"
-                    label="日常"
-                    description="网页、消息与常用词句的快速翻译"
+                    label={copy.daily}
+                    description={copy.dailyDesc}
                     active={config.mode === "conversational"}
                     disabled={readOnly || !loaded || translationSaving}
                     onSelect={onSelectMode}
                   />
                   <ModeChoice
                     mode="academic"
-                    label="学习"
-                    description="结合上下文理解论文、教材与专业内容"
+                    label={copy.study}
+                    description={copy.studyDesc}
                     active={config.mode === "academic"}
                     disabled={readOnly || !loaded || translationSaving}
                     onSelect={onSelectMode}
@@ -405,8 +431,11 @@ export function SettingsView({
 
                 <div className="setting-line reasoning-row">
                   <div>
-                    <strong>翻译思考</strong>
-                    <small>{reasoningDescription}；详细解释会单独优先使用思考模式。</small>
+                    <strong>{copy.reasoningTitle}</strong>
+                    <small>
+                      {reasoningDescription}
+                      {copy.reasoningSuffix}
+                    </small>
                   </div>
                   <button
                     className={`switch-button ${
@@ -415,42 +444,68 @@ export function SettingsView({
                     type="button"
                     role="switch"
                     aria-checked={config.reasoningEnabled}
-                    aria-label="翻译思考"
+                    aria-label={copy.reasoningTitle}
                     disabled={readOnly || !loaded || translationSaving}
                     onClick={onToggleReasoning}
                   >
                     <span />
                   </button>
                 </div>
+
+                {onToggleLanguage && (
+                  <div className="language-inline-row">
+                    <span className="language-inline-label">
+                      {copy.languageLabel}
+                      {copy.languageColon}
+                    </span>
+                    <button
+                      className="language-toggle-button"
+                      type="button"
+                      disabled={readOnly || !loaded || translationSaving}
+                      onClick={onToggleLanguage}
+                      aria-label={copy.languageSwitchHint}
+                      title={copy.languageSwitchHint}
+                    >
+                      {copy.languageValue}
+                    </button>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="panel" aria-labelledby="model-source-label">
                 <div className="model-toolbar">
                   <div>
-                    <h2 id="model-source-label">模型来源</h2>
-                    <p>{modelSourceDescription}</p>
+                    <h2 id="model-source-label">
+                      {config.backend === "local" && nativeLocal
+                        ? copy.llama.toolbarTitle
+                        : copy.modelSourceTitle}
+                    </h2>
+                    <p>
+                      {config.backend === "local" && nativeLocal
+                        ? copy.llama.toolbarDesc
+                        : (modelSourceDescription ?? copy.modelSourceDesc)}
+                    </p>
                   </div>
                   <div
                     className={`source-tabs ${config.backend} ${
                       modelSwitching ? "switching" : ""
                     }`}
-                    aria-label={`当前正在使用${
-                      config.backend === "local" ? "本地模型" : "在线 API"
-                    }`}
+                    aria-label={copy.sourceGroupAria(config.backend)}
                     aria-busy={modelSwitching}
                   >
+                    <span className="source-tabs-thumb" aria-hidden="true" />
                     <button
                       type="button"
                       className={config.backend === "local" ? "active" : ""}
                       aria-pressed={config.backend === "local"}
                       aria-label={
                         config.backend === "local"
-                          ? "当前正在使用本地模型"
-                          : "切换到本地模型"
+                          ? copy.sourceLocalActiveAria
+                          : copy.sourceLocalSwitchAria
                       }
                       title={
                         providerDirty && config.backend !== "local"
-                          ? "切换到本地模型；当前未保存的修改不会应用"
+                          ? copy.sourceUnsavedLocalTitle
                           : undefined
                       }
                       disabled={
@@ -461,8 +516,7 @@ export function SettingsView({
                       }
                       onClick={() => onSelectBackend("local")}
                     >
-                      <span className="source-mode-dot" aria-hidden="true" />
-                      本地
+                      {copy.sourceLocal}
                     </button>
                     <button
                       type="button"
@@ -470,12 +524,12 @@ export function SettingsView({
                       aria-pressed={config.backend === "api"}
                       aria-label={
                         config.backend === "api"
-                          ? "当前正在使用在线 API"
-                          : "切换到在线 API"
+                          ? copy.sourceApiActiveAria
+                          : copy.sourceApiSwitchAria
                       }
                       title={
                         providerDirty && config.backend !== "api"
-                          ? "切换到在线 API；当前未保存的修改不会应用"
+                          ? copy.sourceUnsavedApiTitle
                           : undefined
                       }
                       disabled={
@@ -486,34 +540,46 @@ export function SettingsView({
                       }
                       onClick={() => onSelectBackend("api")}
                     >
-                      <span className="source-mode-dot" aria-hidden="true" />
-                      API
+                      {copy.sourceApi}
                     </button>
                   </div>
                 </div>
 
+                {config.backend === "local" && nativeLocal ? (
+                  <NativeLocalPanel
+                    {...nativeLocal}
+                    language={language}
+                    readOnly={readOnly}
+                    loaded={loaded}
+                    connectionStatus={connectionStatus}
+                    onTestConnection={onTestConnection}
+                  />
+                ) : (
+                  <>
                 <div className="form-rows">
                   <div className="form-row provider-preset-row">
-                    <span className="row-label">快速配置</span>
+                    <span className="row-label">{copy.quickConfig}</span>
                     <div className="provider-preset-content">
                       <div
                         className="provider-preset-list"
-                        aria-label="快速切换模型服务配置"
+                        aria-label={copy.quickConfigAria}
                       >
-                        {(config.backend === "api"
-                          ? apiProviderPresets
-                          : localProviderPresets
-                        ).map((preset) => {
-                          const portalName =
-                            config.backend === "api"
-                              ? "官方 API 平台"
-                              : "官方配置文档";
+                        {currentPresets.map((preset) => {
+                          const selected = resolvedPreset === preset.id;
+                          const label = presetDisplayLabel(
+                            preset.id,
+                            preset.label,
+                            language,
+                          );
                           return (
                             <button
                               key={preset.id}
-                              className={`provider-preset provider-${preset.id}`}
+                              className={`provider-preset provider-${preset.id} ${
+                                selected ? "active" : ""
+                              }`}
                               type="button"
                               disabled={readOnly}
+                              aria-pressed={selected}
                               onClick={() =>
                                 onSelectProviderPreset(preset.id)
                               }
@@ -521,10 +587,10 @@ export function SettingsView({
                                 event.preventDefault();
                                 if (!readOnly) onOpenProviderPortal(preset.id);
                               }}
-                              aria-label={`${preset.label}：左键应用预设，右键打开${portalName}`}
-                              title={`左键应用 ${preset.label} 预设 · 右键打开${portalName}`}
+                              aria-label={copy.presetAria(label, portalName)}
+                              title={copy.presetTitle(label, portalName)}
                             >
-                              {preset.label}
+                              {label}
                             </button>
                           );
                         })}
@@ -533,30 +599,60 @@ export function SettingsView({
                   </div>
 
                   <div className="form-row">
-                    <label htmlFor="base-url">服务地址</label>
-                    <input
-                      id="base-url"
-                      disabled={readOnly}
-                      value={endpoint.baseUrl}
-                      onChange={(event) =>
-                        onSetEndpoint(
-                          config.backend,
-                          "baseUrl",
-                          event.target.value,
-                        )
-                      }
-                      onBlur={(event) => {
-                        if (config.backend === "api") {
-                          onRefreshApiKeyStatus(event.currentTarget.value);
+                    <label htmlFor="base-url">{copy.baseUrl}</label>
+                    <div className="field-with-action">
+                      <input
+                        id="base-url"
+                        disabled={readOnly}
+                        value={endpoint.baseUrl}
+                        onChange={(event) =>
+                          onSetEndpoint(
+                            config.backend,
+                            "baseUrl",
+                            event.target.value,
+                          )
                         }
-                      }}
-                      placeholder="https://…/v1"
-                      spellCheck={false}
-                    />
+                        onBlur={(event) => {
+                          if (config.backend === "api") {
+                            onRefreshApiKeyStatus(event.currentTarget.value);
+                          }
+                        }}
+                        placeholder="https://…/v1"
+                        spellCheck={false}
+                      />
+                      {activePresetMeta && (
+                        <button
+                          className="portal-link-button"
+                          type="button"
+                          disabled={readOnly}
+                          onClick={() =>
+                            onOpenProviderPortal(activePresetMeta.id)
+                          }
+                          aria-label={copy.openPortal(
+                            presetDisplayLabel(
+                              activePresetMeta.id,
+                              activePresetMeta.label,
+                              language,
+                            ),
+                            portalName,
+                          )}
+                          title={copy.openPortal(
+                            presetDisplayLabel(
+                              activePresetMeta.id,
+                              activePresetMeta.label,
+                              language,
+                            ),
+                            portalName,
+                          )}
+                        >
+                          <ExternalPortalIcon />
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   <div className="form-row">
-                    <label htmlFor="model-name">模型名称</label>
+                    <label htmlFor="model-name">{copy.modelName}</label>
                     <input
                       id="model-name"
                       disabled={readOnly}
@@ -570,8 +666,8 @@ export function SettingsView({
                       }
                       placeholder={
                         config.backend === "local"
-                          ? "例如 qwen3:8b"
-                          : "例如模型服务提供的 model id"
+                          ? copy.modelPlaceholderLocal
+                          : copy.modelPlaceholderApi
                       }
                       spellCheck={false}
                     />
@@ -580,59 +676,95 @@ export function SettingsView({
                   {config.backend === "api" && (
                     <div className="form-row">
                       <span className="row-label">{apiKeyLabel}</span>
-                      {config.hasApiKey && !editingApiKey ? (
-                        <button
-                          className="credential-slot"
-                          type="button"
-                          disabled={readOnly}
-                          aria-label={`${
-                            config.apiKeyHint ?? `已保存 ${apiKeyLabel}`
-                          }，点击修改`}
-                          onClick={onBeginApiKeyEdit}
-                        >
-                          <span className="credential-mask">
-                            {config.apiKeyHint ?? "••••••••"}
-                          </span>
-                          <span className="credential-prompt">
-                            点击修改 {apiKeyLabel}
-                          </span>
-                        </button>
-                      ) : (
-                        <input
-                          id="api-key"
-                          disabled={readOnly}
-                          type="password"
-                          value={apiKey}
-                          autoFocus={editingApiKey}
-                          onChange={(event) => onSetApiKey(event.target.value)}
-                          onBlur={onFinishApiKeyEdit}
-                          placeholder={
-                            config.hasApiKey
-                              ? `输入新的 ${apiKeyLabel}`
-                              : `输入 ${apiKeyLabel}`
-                          }
-                          aria-label={apiKeyLabel}
-                          autoComplete="off"
-                        />
-                      )}
+                      <div className="field-with-action">
+                        {config.hasApiKey && !editingApiKey ? (
+                          <button
+                            className="credential-slot"
+                            type="button"
+                            disabled={readOnly}
+                            aria-label={copy.credentialEditAria(
+                              config.apiKeyHint ??
+                                copy.savedKeyFallback(apiKeyLabel),
+                            )}
+                            onClick={onBeginApiKeyEdit}
+                          >
+                            <span className="credential-mask">
+                              {config.apiKeyHint ?? "••••••••"}
+                            </span>
+                            <span className="credential-prompt">
+                              {copy.credentialEditPrompt(apiKeyLabel)}
+                            </span>
+                          </button>
+                        ) : (
+                          <input
+                            id="api-key"
+                            disabled={readOnly}
+                            type="password"
+                            value={apiKey}
+                            autoFocus={editingApiKey}
+                            onChange={(event) =>
+                              onSetApiKey(event.target.value)
+                            }
+                            onBlur={onFinishApiKeyEdit}
+                            placeholder={
+                              config.hasApiKey
+                                ? copy.apiKeyPlaceholderNew(apiKeyLabel)
+                                : copy.apiKeyPlaceholder(apiKeyLabel)
+                            }
+                            aria-label={apiKeyLabel}
+                            autoComplete="off"
+                          />
+                        )}
+                        {config.hasApiKey && (
+                          <button
+                            className="credential-clear-button"
+                            type="button"
+                            data-api-key-action
+                            disabled={readOnly}
+                            onMouseDown={(event) => event.preventDefault()}
+                            onClick={onClearApiKey}
+                            aria-label={copy.removeAria(apiKeyLabel)}
+                            title={copy.removeTitle(apiKeyLabel)}
+                          >
+                            {copy.remove}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   )}
 
-                  <div className="form-row timeout-row">
-                    <label htmlFor="timeout-seconds">超时时间</label>
-                    <div className="number-control">
-                      <input
-                        id="timeout-seconds"
-                        disabled={readOnly}
-                        type="number"
-                        min={5}
-                        max={180}
-                        value={config.timeoutSeconds}
-                        onChange={(event) =>
-                          onSetTimeoutSeconds(Number(event.target.value))
-                        }
-                      />
-                      <span>秒</span>
+                  <div className="form-row advanced-row">
+                    <span className="row-label">{copy.timeout}</span>
+                    <div className="advanced-control">
+                      <button
+                        className="advanced-toggle"
+                        type="button"
+                        aria-expanded={advancedOpen}
+                        aria-controls="timeout-panel"
+                        onClick={() => setAdvancedOpen((open) => !open)}
+                      >
+                        <span>{copy.seconds(config.timeoutSeconds)}</span>
+                        <ChevronIcon open={advancedOpen} />
+                      </button>
+                      {advancedOpen && (
+                        <div id="timeout-panel" className="number-control">
+                          <label className="sr-only" htmlFor="timeout-seconds">
+                            {copy.timeout}
+                          </label>
+                          <input
+                            id="timeout-seconds"
+                            disabled={readOnly}
+                            type="number"
+                            min={5}
+                            max={180}
+                            value={config.timeoutSeconds}
+                            onChange={(event) =>
+                              onSetTimeoutSeconds(Number(event.target.value))
+                            }
+                          />
+                          <span>{copy.secondsUnit}</span>
+                        </div>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -653,7 +785,11 @@ export function SettingsView({
                     type="button"
                     onClick={onTestConnection}
                     aria-busy={connectionStatus.kind === "working"}
-                    aria-describedby={connectionStatus.message ? "connection-feedback" : undefined}
+                    aria-describedby={
+                      connectionStatus.message
+                        ? "connection-feedback"
+                        : undefined
+                    }
                     disabled={
                       readOnly ||
                       !loaded ||
@@ -664,21 +800,21 @@ export function SettingsView({
                     }
                     aria-label={
                       connectionStatus.kind === "working"
-                        ? "正在测试连接"
+                        ? copy.testWorkingAria
                         : connectionStatus.kind === "idle"
-                          ? "测试连接"
-                          : "重新测试连接"
+                          ? copy.testIdleAria
+                          : copy.testRetryAria
                     }
                     title={
                       connectionStatus.kind === "working"
-                        ? "正在测试连接"
+                        ? copy.testWorkingAria
                         : connectionStatus.kind === "idle"
-                          ? "测试连接"
-                          : "重新测试连接"
+                          ? copy.testIdleAria
+                          : copy.testRetryAria
                     }
                   >
-                    <ConnectionButtonBorder />
                     <ConnectionIcon health={connectionStatus.kind} />
+                    <span className="test-button-label">{copy.testLabel}</span>
                   </button>
                   <button
                     className={`provider-save-button ${
@@ -702,46 +838,40 @@ export function SettingsView({
                     }
                     aria-label={
                       modelSaving
-                        ? "正在保存当前配置"
+                        ? copy.saveWorkingAria
                         : saveConfirmed
-                          ? "当前配置已保存"
-                          : "保存当前配置"
+                          ? copy.savedAria
+                          : copy.saveAria
                     }
                   >
-                    <SaveButtonBorder />
                     {(modelSaving || saveConfirmed) && (
                       <SaveStatusIcon saving={modelSaving} />
                     )}
                     <span className="save-button-label">
-                      {modelSaving ? "保存中" : saveConfirmed ? "已保存" : "保存"}
+                      {modelSaving
+                        ? copy.savingLabel
+                        : saveConfirmed
+                          ? copy.savedLabel
+                          : copy.saveLabel}
                     </span>
                   </button>
                 </div>
+                  </>
+                )}
               </div>
             )}
             {section === "translation" && translationExtras}
           </div>
 
-          {(status.kind !== "idle" ||
-            (section === "model" &&
-              config.backend === "api" &&
-              config.hasApiKey &&
-              editingApiKey)) && (
-            <footer className="settings-footer">
-              <div className={`settings-status ${status.kind}`} role="status">
-                <span>{status.message}</span>
-                {section === "model" &&
-                  config.backend === "api" &&
-                  config.hasApiKey &&
-                  editingApiKey && (
-                    <button type="button" data-api-key-action disabled={readOnly}
-                      onMouseDown={(event) => event.preventDefault()} onClick={onClearApiKey}>
-                      移除 {apiKeyLabel}
-                    </button>
-                  )}
-              </div>
-            </footer>
-          )}
+          <footer
+            className={`settings-footer ${
+              status.kind === "idle" ? "empty" : ""
+            }`}
+          >
+            <div className={`settings-status ${status.kind}`} role="status">
+              <span title={status.message || undefined}>{status.message}</span>
+            </div>
+          </footer>
         </form>
       </section>
     </main>

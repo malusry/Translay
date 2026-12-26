@@ -1,4 +1,5 @@
 pub mod credentials;
+pub mod gguf;
 pub mod local_model_detection;
 pub mod model_config;
 pub mod model_transport;

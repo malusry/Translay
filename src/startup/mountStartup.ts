@@ -4,6 +4,7 @@ import mark from "../../assets/brand/folded-ribbon/mark.svg?no-inline";
 import lettering from "../../assets/brand/folded-ribbon/lettering.svg?no-inline";
 import ribbonMask from "../../assets/brand/folded-ribbon/ribbon-mask.svg?no-inline";
 import { confirmationDelay, startupLabel, type StartupSnapshot } from "./startupState";
+import { getUiLanguage, type UiLanguage } from "../shared/i18n";
 import "../shared/base.css";
 import "./startup.css";
 
@@ -24,6 +25,7 @@ export function mountStartup(root: HTMLElement, earlyPresentation = false) {
   const signature = root.querySelector<HTMLElement>(".startup-signature")!;
   const label = signature.querySelector<HTMLElement>(".startup-label")!;
   let disposed = false, busy = false, generation = 0, started = 0, scheduled = false;
+  let language: UiLanguage = "zh-CN";
   let poll: ReturnType<typeof setTimeout> | undefined;
   let slow: ReturnType<typeof setTimeout> | undefined;
   const timers: ReturnType<typeof setTimeout>[] = [];
@@ -39,7 +41,7 @@ export function mountStartup(root: HTMLElement, earlyPresentation = false) {
     signature.className = `startup-signature playing ${next.phase === "already" ? "already" : ""}`;
     const id = generation;
     slow = setTimeout(() => {
-      if (!disposed && generation === id && !scheduled) label.textContent = "正在启动";
+      if (!disposed && generation === id && !scheduled) label.textContent = startupLabel("loading", language);
     }, 1900);
   }
   const later = (fn: () => void, delay: number, id: number) => {
@@ -60,7 +62,7 @@ export function mountStartup(root: HTMLElement, earlyPresentation = false) {
         scheduled = true; clearTimeout(slow);
         const id = generation;
         later(() => {
-          label.textContent = startupLabel(next.phase);
+          label.textContent = startupLabel(next.phase, language);
           later(() => {
             signature.classList.add("leaving");
             later(() => {
@@ -84,6 +86,7 @@ export function mountStartup(root: HTMLElement, earlyPresentation = false) {
     // Native creation explicitly permits this only for a visible cold launch.
     // Paint while the main thread is still preparing the other WebViews.
     if (earlyPresentation) begin({ generation: 1, phase: "loading", visible: true });
+    void getUiLanguage().then((lang) => { if (!disposed) language = lang; }).catch(() => {});
     unlisten = await listen("startup-repeat", () => { void sync(); });
     if (disposed) { unlisten(); return; }
     await sync(true);

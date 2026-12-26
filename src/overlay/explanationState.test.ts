@@ -5,6 +5,7 @@ import {
   applyExplanationFailure,
   idleExplanationLoadState,
   applyExplanationResult,
+  applyExplanationStream,
   beginExplanationLoad,
   formatExplanationForCopy,
   explanationErrorMessage,
@@ -91,4 +92,20 @@ test("closing a pending explanation rejects late success and failure for the sam
   expect(applyExplanationResult(closed, 7, 7, explanation)).toBe(closed);
   expect(applyExplanationFailure(closed, 7, 7, "late failure")).toBe(closed);
   expect(shouldStartExplanationLoad(closed, 7)).toBe(true);
+});
+
+test("streaming explanation chunks transition loading -> streaming -> ready and ignore stale requests", () => {
+  const loading = beginExplanationLoad(12);
+  const partial: ExplanationContent = {
+    coreExplanation: "正在生成的解释",
+    keyConcepts: [],
+    caveat: "",
+  };
+  const streaming = applyExplanationStream(loading, 12, 12, partial);
+  expect(streaming.status).toBe("streaming");
+  expect(streaming.content?.coreExplanation).toBe("正在生成的解释");
+  expect(applyExplanationStream(streaming, 13, 12, explanation)).toBe(streaming);
+  const ready = applyExplanationResult(streaming, 12, 12, explanation);
+  expect(ready.status).toBe("ready");
+  expect(ready.content).toEqual(explanation);
 });

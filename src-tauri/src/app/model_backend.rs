@@ -3,7 +3,9 @@ use tracing::warn;
 
 use crate::{
     credential_store::CredentialStore,
-    model_config::{ModelBackend, ModelConfig, ModelConfigStore, ModelConfigView, validate_config},
+    model_config::{
+        ModelBackend, ModelConfig, ModelConfigStore, ModelConfigView, UiLanguage, validate_config,
+    },
 };
 
 use super::{commands::model_config_view, tray};
@@ -15,10 +17,12 @@ pub(super) fn alternate_model_backend(backend: ModelBackend) -> ModelBackend {
     }
 }
 
-pub(super) fn tray_model_switch_label(active: ModelBackend) -> &'static str {
-    match active {
-        ModelBackend::Local => "切换至 API",
-        ModelBackend::Api => "切换至本地模型",
+pub(super) fn tray_model_switch_label(active: ModelBackend, language: UiLanguage) -> &'static str {
+    match (active, language) {
+        (ModelBackend::Local, UiLanguage::En) => "Switch to API",
+        (ModelBackend::Api, UiLanguage::En) => "Switch to Local",
+        (ModelBackend::Local, UiLanguage::ZhCn) => "切换至 API",
+        (ModelBackend::Api, UiLanguage::ZhCn) => "切换至本地模型",
     }
 }
 
@@ -32,7 +36,11 @@ fn ensure_model_backend_available(
     validate_config(&candidate)?;
     if backend == ModelBackend::Api && credentials.api_key_hint(&candidate.api.base_url)?.is_none()
     {
-        return Err("请先保存 API Key，再切换到 API".to_owned());
+        return Err(if config.language.is_english() {
+            "Save an API key before switching to API.".to_owned()
+        } else {
+            "请先保存 API Key，再切换到 API".to_owned()
+        });
     }
     Ok(())
 }
@@ -92,6 +100,8 @@ pub(super) fn sync_model_backend_surfaces(
 ) -> Result<ModelConfigView, String> {
     let view = model_config_view(config, credentials)?;
     refresh_tray_model_switch(app, config, credentials);
+    let _ = app.emit("ui-language-changed", view.config.language);
+    let _ = app.emit("translation-mode-changed", view.config.mode);
     if let Err(error) = app.emit("model-backend-changed", view.clone()) {
         warn!(
             application = "Translay",
@@ -124,7 +134,21 @@ mod tests {
 
     #[test]
     fn menu_label_describes_the_click_result() {
-        assert_eq!(tray_model_switch_label(ModelBackend::Local), "切换至 API");
-        assert_eq!(tray_model_switch_label(ModelBackend::Api), "切换至本地模型");
+        assert_eq!(
+            tray_model_switch_label(ModelBackend::Local, UiLanguage::ZhCn),
+            "切换至 API"
+        );
+        assert_eq!(
+            tray_model_switch_label(ModelBackend::Api, UiLanguage::ZhCn),
+            "切换至本地模型"
+        );
+        assert_eq!(
+            tray_model_switch_label(ModelBackend::Local, UiLanguage::En),
+            "Switch to API"
+        );
+        assert_eq!(
+            tray_model_switch_label(ModelBackend::Api, UiLanguage::En),
+            "Switch to Local"
+        );
     }
 }

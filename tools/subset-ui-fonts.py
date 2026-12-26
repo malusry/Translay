@@ -20,7 +20,7 @@ root = Path(__file__).resolve().parents[1]
 destination = root / 'src/shared/fonts'
 destination.mkdir(exist_ok=True)
 sources = args.source_directory.resolve()
-interface_files = sorted((root / 'src/settings').glob('*.ts*')) + [root / 'src/tray-menu/TrayMenu.tsx', root / 'src-tauri/src/app/tray_menu.rs']
+interface_files = sorted((root / 'src/settings').glob('*.ts*')) + [root / 'src/shared/i18n.ts', root / 'src/tray-menu/TrayMenu.tsx', root / 'src-tauri/src/app/tray_menu.rs']
 interface_text = ''.join(p.read_text(encoding='utf-8') for p in interface_files)
 interface_chars = set(map(chr, range(32, 127))) | set(re.findall(r'[\u3000-\u303f\u3400-\u9fff\uff00-\uffef]', interface_text)) | set('…—·×✓')
 display_chars = set('日常翻译模型配置')

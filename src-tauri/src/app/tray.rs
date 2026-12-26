@@ -430,12 +430,13 @@ pub(super) fn handle_tray_event(app: &tauri::AppHandle, event: TrayIconEvent) {
             super::tray_menu::record_manual_event(app, "tray-double-mode-toggle");
             match toggle_translation_mode(app) {
                 Ok(mode) => {
+                    let language = app.state::<ModelConfigStore>().get().language;
                     if let Err(error) = app.state::<TrayFeedbackManager>().show(
                         app,
                         position,
                         Some(rect),
                         mode,
-                        translation_mode_feedback(mode).to_owned(),
+                        translation_mode_feedback(mode, language).to_owned(),
                     ) {
                         warn!(%error, "tray style feedback failed");
                     }
@@ -651,6 +652,18 @@ fn schedule_fold(app: &tauri::AppHandle, generation: u64) {
 }
 
 fn tray_tooltip(config: &ModelConfig) -> String {
+    if config.language.is_english() {
+        let mode = match config.mode {
+            TranslationMode::Conversational => "Daily",
+            TranslationMode::Academic => "Study",
+        };
+        let icon = if config.selection_icon_enabled {
+            "On"
+        } else {
+            "Off"
+        };
+        return format!("Mode: {mode}\nIcon: {icon}");
+    }
     let mode = match config.mode {
         TranslationMode::Conversational => "日常",
         TranslationMode::Academic => "学习",
@@ -680,20 +693,25 @@ pub(super) fn next_translation_mode(mode: TranslationMode) -> TranslationMode {
     }
 }
 
-fn translation_mode_feedback(mode: TranslationMode) -> &'static str {
-    match mode {
-        TranslationMode::Conversational => "日常",
-        TranslationMode::Academic => "学习",
+fn translation_mode_feedback(
+    mode: TranslationMode,
+    language: crate::model_config::UiLanguage,
+) -> &'static str {
+    match (mode, language) {
+        (TranslationMode::Conversational, crate::model_config::UiLanguage::En) => "Daily",
+        (TranslationMode::Academic, crate::model_config::UiLanguage::En) => "Study",
+        (TranslationMode::Conversational, crate::model_config::UiLanguage::ZhCn) => "日常",
+        (TranslationMode::Academic, crate::model_config::UiLanguage::ZhCn) => "学习",
     }
 }
 
-fn toggle_translation_mode(app: &tauri::AppHandle) -> Result<TranslationMode, String> {
+fn set_translation_mode(
+    app: &tauri::AppHandle,
+    mode: TranslationMode,
+) -> Result<TranslationMode, String> {
     let config = app.state::<ModelConfigStore>();
     let credentials = app.state::<CredentialStore>();
-    let mut next = config.get();
-    next.mode = next_translation_mode(next.mode);
-    let mode = next.mode;
-    config.save(next)?;
+    config.set_mode(mode)?;
     if let Err(error) = sync_model_backend_surfaces(app, config.inner(), credentials.inner()) {
         if let Err(error) = refresh_tray_state(app) {
             warn!(%error, "tray mode state refresh failed");
@@ -709,6 +727,11 @@ fn toggle_translation_mode(app: &tauri::AppHandle) -> Result<TranslationMode, St
         );
     }
     Ok(mode)
+}
+
+fn toggle_translation_mode(app: &tauri::AppHandle) -> Result<TranslationMode, String> {
+    let current = app.state::<ModelConfigStore>().get().mode;
+    set_translation_mode(app, next_translation_mode(current))
 }
 
 pub(super) fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
@@ -785,6 +808,15 @@ pub(super) async fn perform_action(app: &tauri::AppHandle, action: &str) -> Resu
 
 fn perform_blocking_action(app: &tauri::AppHandle, action: &str) -> Result<(), String> {
     match action {
+        "mode-daily" => set_translation_mode(app, TranslationMode::Conversational).map(|_| ()),
+        "mode-study" => set_translation_mode(app, TranslationMode::Academic).map(|_| ()),
+        "toggle-language" => {
+            let config = app.state::<ModelConfigStore>();
+            let credentials = app.state::<CredentialStore>();
+            let next = config.get().language.toggle();
+            config.set_language(next)?;
+            sync_model_backend_surfaces(app, config.inner(), credentials.inner()).map(|_| ())
+        }
         "switch-model-backend" => {
             let config = app.state::<ModelConfigStore>();
             let credentials = app.state::<CredentialStore>();
@@ -1205,18 +1237,30 @@ mod tests {
 
     #[test]
     fn double_click_alternates_usage_modes_and_feedback() {
+        use crate::model_config::UiLanguage;
         assert_eq!(
             next_translation_mode(TranslationMode::Conversational),
             TranslationMode::Academic
         );
-        assert_eq!(translation_mode_feedback(TranslationMode::Academic), "学习");
+        assert_eq!(
+            translation_mode_feedback(TranslationMode::Academic, UiLanguage::ZhCn),
+            "学习"
+        );
+        assert_eq!(
+            translation_mode_feedback(TranslationMode::Academic, UiLanguage::En),
+            "Study"
+        );
         assert_eq!(
             next_translation_mode(TranslationMode::Academic),
             TranslationMode::Conversational
         );
         assert_eq!(
-            translation_mode_feedback(TranslationMode::Conversational),
+            translation_mode_feedback(TranslationMode::Conversational, UiLanguage::ZhCn),
             "日常"
+        );
+        assert_eq!(
+            translation_mode_feedback(TranslationMode::Conversational, UiLanguage::En),
+            "Daily"
         );
     }
 

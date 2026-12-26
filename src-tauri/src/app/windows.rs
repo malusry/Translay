@@ -152,7 +152,7 @@ pub(super) async fn on_window_thread<T: Send + 'static>(
     receive.await.map_err(|e| format!("窗口操作未完成：{e}"))?
 }
 
-const TRAY_FEEDBACK_WIDTH: f64 = 64.0;
+const TRAY_FEEDBACK_WIDTH: f64 = 76.0;
 const TRAY_FEEDBACK_HEIGHT: f64 = 48.0;
 const TRAY_FEEDBACK_VISIBLE_GAP: f64 = 2.0;
 // The 12px vertical shadow margin may overlap the taskbar by 10px,
@@ -179,7 +179,10 @@ pub(super) fn create_overlay_window_with_data(
 
     WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("index.html".into()))
         .title("Translay")
-        .inner_size(148.0, 58.0)
+        .inner_size(
+            crate::config::OVERLAY_LOADING_WIDTH as f64,
+            crate::config::OVERLAY_LOADING_HEIGHT as f64,
+        )
         .visible(false)
         .focused(false)
         .decorations(false)
@@ -204,7 +207,7 @@ pub(super) fn create_selection_button_window(app: &tauri::AppHandle) -> Result<(
 
     let data_directory = resolve_webview_data_directory(app, "selection-button")?;
 
-    WebviewWindowBuilder::new(
+    let window = WebviewWindowBuilder::new(
         app,
         "selection-button",
         WebviewUrl::App("index.html?view=selection-button".into()),
@@ -221,11 +224,40 @@ pub(super) fn create_selection_button_window(app: &tauri::AppHandle) -> Result<(
     .minimizable(false)
     .closable(false)
     .transparent(true)
+    .background_color(tauri::window::Color(0, 0, 0, 0))
     .shadow(false)
     .data_directory(data_directory)
     .build()
-    .map(|_| ())
-    .map_err(|error| format!("初始化划词翻译按钮失败：{error}"))
+    .map_err(|error| format!("初始化划词翻译按钮失败：{error}"))?;
+    disable_transparent_window_chrome(&window);
+    Ok(())
+}
+
+fn disable_transparent_window_chrome(window: &WebviewWindow) {
+    use windows::Win32::Graphics::Dwm::{
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+    };
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND;
+    let border_none: u32 = DWMWA_COLOR_NONE;
+    // SAFETY: hwnd is a live top-level window and both attribute values outlive the call.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            (&border_none as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
 }
 
 pub(super) fn create_tray_feedback_window(app: &tauri::AppHandle) -> Result<(), String> {
@@ -682,35 +714,66 @@ fn ensure_settings_window(app: &tauri::AppHandle) -> Result<WebviewWindow, Strin
         Some(window) => window,
         None => {
             let data_directory = resolve_webview_data_directory(app, "settings")?;
-            let window = WebviewWindowBuilder::new(
-                app,
-                "settings",
-                WebviewUrl::App("index.html?view=settings".into()),
-            )
-            .title("Translay 设置")
-            .inner_size(680.0, 570.0)
-            .visible(false)
-            .focused(true)
-            .center()
-            .decorations(false)
-            .always_on_top(false)
-            .skip_taskbar(false)
-            .resizable(false)
-            .maximizable(false)
-            .minimizable(true)
-            .closable(false)
-            .shadow(true)
-            .data_directory(data_directory)
-            .build()
-            .map_err(|error| format!("创建配置窗口失败：{error}"))?;
+            let mica_supported = supports_win11_mica();
+            let settings_url = if mica_supported {
+                "index.html?view=settings&mica=1"
+            } else {
+                "index.html?view=settings"
+            };
+            let window =
+                WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(settings_url.into()))
+                    .title("Translay 设置")
+                    .inner_size(680.0, 570.0)
+                    .visible(false)
+                    .focused(true)
+                    .center()
+                    .decorations(false)
+                    .always_on_top(false)
+                    .skip_taskbar(false)
+                    .resizable(false)
+                    .maximizable(false)
+                    .minimizable(true)
+                    .closable(false)
+                    .transparent(mica_supported)
+                    .shadow(true)
+                    .data_directory(data_directory)
+                    .build()
+                    .map_err(|error| format!("创建配置窗口失败：{error}"))?;
+            if mica_supported && !apply_settings_mica(&window) {
+                let _ = window.eval("delete document.documentElement.dataset.nativeMica");
+            }
             let handle = app.clone();
-            window.on_window_event(move |event| {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            window.on_window_event(move |event| match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
                     if let Err(error) = hide_settings_window(&handle) {
                         tracing::warn!(%error, "settings close failed");
                     }
                 }
+                tauri::WindowEvent::DragDrop(drag_event) => {
+                    use tauri::Emitter;
+                    if let Some(win) = handle.get_webview_window("settings") {
+                        match drag_event {
+                            tauri::DragDropEvent::Enter { .. } => {
+                                let _ = win.emit("settings-drag-state", true);
+                            }
+                            tauri::DragDropEvent::Leave => {
+                                let _ = win.emit("settings-drag-state", false);
+                            }
+                            tauri::DragDropEvent::Drop { paths, .. } => {
+                                let _ = win.emit("settings-drag-state", false);
+                                if let Some(first) = paths.first() {
+                                    let _ = win.emit(
+                                        "settings-path-dropped",
+                                        first.to_string_lossy().into_owned(),
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
             });
             window
         }
@@ -720,6 +783,9 @@ fn ensure_settings_window(app: &tauri::AppHandle) -> Result<WebviewWindow, Strin
 
 fn present_settings_window(window: &WebviewWindow) -> Result<(), String> {
     refresh_settings_window_icon(&window)?;
+    if supports_win11_mica() {
+        sync_settings_dark_mode(window);
+    }
     window
         .unminimize()
         .map_err(|error| format!("恢复配置窗口失败：{error}"))?;
@@ -729,6 +795,95 @@ fn present_settings_window(window: &WebviewWindow) -> Result<(), String> {
     window
         .set_focus()
         .map_err(|error| format!("聚焦配置窗口失败：{error}"))
+}
+
+fn supports_win11_mica() -> bool {
+    use windows::{
+        Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
+        core::w,
+    };
+    let mut buffer = [0u16; 32];
+    let mut size = std::mem::size_of_val(&buffer) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if result.is_err() {
+        return false;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..len])
+        .trim()
+        .parse::<u32>()
+        .is_ok_and(|build| build >= 22621)
+}
+
+fn apps_use_dark_mode() -> bool {
+    use windows::{
+        Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+        core::w,
+    };
+    let mut value: u32 = 1;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut value as *mut u32).cast()),
+            Some(&mut size),
+        )
+    };
+    result.is_ok() && value == 0
+}
+
+fn sync_settings_dark_mode(window: &WebviewWindow) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let dark: i32 = i32::from(apps_use_dark_mode());
+    // SAFETY: hwnd is a live top-level window and dark (Win32 BOOL) outlives the call.
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+}
+
+fn apply_settings_mica(window: &WebviewWindow) -> bool {
+    use tauri::window::{Effect, EffectsBuilder};
+    use windows::Win32::Graphics::Dwm::{
+        DWM_WINDOW_CORNER_PREFERENCE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute,
+    };
+    sync_settings_dark_mode(window);
+    if let Ok(hwnd) = window.hwnd() {
+        let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        // SAFETY: hwnd is a live top-level window and preference outlives the call.
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+        };
+    }
+    let effects = EffectsBuilder::new().effect(Effect::Mica).build();
+    window.set_effects(Some(effects)).is_ok()
 }
 
 fn refresh_settings_window_icon(window: &WebviewWindow) -> Result<(), String> {

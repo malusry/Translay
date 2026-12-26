@@ -1,5 +1,6 @@
 import {
   type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -8,15 +9,24 @@ import {
   useState,
 } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import type { CapturePayload } from "../shared/types";
+import type { CapturePayload, UiLanguage } from "../shared/types";
+import {
+  getUiLanguage,
+  normalizeUiLanguage,
+  onUiLanguageChanged,
+  uiCopy,
+} from "../shared/i18n";
 import {
   attachLifecycleSynchronization,
   startBoundedPolling,
   syncLatestCapture as synchronizeLatestCapture,
 } from "./overlayDelivery";
 import {
+  alternateTranslationMode,
   applyPayload,
+  canSwitchTranslationMode,
   conversationalToneNote,
+  isStreamingTranslation,
   shouldBridgeLoadingToResult,
   shouldAcceptCapturePayload,
   shouldShowExplanationAction,
@@ -42,6 +52,7 @@ import {
 import {
   applyExplanationFailure,
   applyExplanationResult,
+  applyExplanationStream,
   beginExplanationLoad,
   developmentExplanationPreview,
   explanationErrorMessage,
@@ -52,25 +63,33 @@ import {
 } from "./explanationState";
 import {
   acknowledgeCapture,
+  beginOverlayDrag,
   copyTranslation as copyTranslationToClipboard,
   dismissOverlay,
+  endOverlayDrag,
   explainTranslation,
   cancelExplanation,
   fitOverlayHeight,
   getLatestCapture,
   notifyOverlayFrontendReady,
   onCaptureResult,
+  onExplanationStream,
   onOverlayDismissRequested,
+  retranslateWithMode,
   retryCapture,
   setOverlayHovered,
+  updateOverlayDrag,
 } from "./overlayIpc";
 import { developmentPreview } from "./overlayPreview";
 import { OverlayView } from "./OverlayView";
 import "./overlay.css";
 
 const ENABLE_STAGED_REVEAL = true;
-const EXPLANATION_PANEL_HEIGHT = 292;
-const EXPLANATION_PANEL_GAP = 8;
+const EXPLANATION_PANEL_HEIGHT = 216;
+const EXPLANATION_PANEL_MIN_HEIGHT = 92;
+const EXPLANATION_PANEL_MAX_HEIGHT = 296;
+const EXPLANATION_EXPANDED_MAX_TOTAL_HEIGHT = 584;
+const EXPLANATION_PANEL_GAP = 6;
 const EXPLANATION_REVEAL_SAFETY_TIMEOUT_MS = 520;
 const EXPLANATION_RETURN_SAFETY_TIMEOUT_MS = 260;
 
@@ -116,11 +135,47 @@ type MotionDebugWindow = Window & {
 export function Overlay() {
   const previewRef = useRef(developmentPreview());
   const [payload, setPayload] = useState(previewRef.current ?? waitingPayload);
+  const [uiLanguage, setUiLanguage] = useState<UiLanguage>(() =>
+    normalizeUiLanguage(previewRef.current?.uiLanguage),
+  );
+  const uiLanguageRef = useRef<UiLanguage>(uiLanguage);
+  uiLanguageRef.current = uiLanguage;
   const [copiedRequestId, setCopiedRequestId] = useState<number | null>(null);
   const retryLayoutRequestRef = useRef<number | null>(null);
   const retryRequestRef = useRef<number | null>(null);
   const [retryRequestId, setRetryRequestId] = useState<number | null>(null);
+  const modeSwitchRequestRef = useRef<number | null>(null);
+  const modeSwitchCarryRef = useRef<{
+    fromRequestId: number;
+    wasPinned: boolean;
+  } | null>(null);
+  const [modeSwitchingRequestId, setModeSwitchingRequestId] = useState<
+    number | null
+  >(null);
+  const [pinnedRequestId, setPinnedRequestId] = useState<number | null>(null);
+  const pinnedRef = useRef<number | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const dragSessionRef = useRef<{
+    requestId: number;
+    pointerId: number;
+    frame: number;
+  } | null>(null);
   const [compactOverflowRequestId, setCompactOverflowRequestId] = useState<number | null>(null);
+  const [fastRevealRequestId, setFastRevealRequestId] = useState<number | null>(
+    null,
+  );
+  const [streamedRequestId, setStreamedRequestId] = useState<number | null>(
+    null,
+  );
+  const [streamTypingDoneRequestId, setStreamTypingDoneRequestId] = useState<
+    number | null
+  >(null);
+  const [surfaceSettle, setSurfaceSettle] = useState<{
+    requestId: number;
+    heightPx: number;
+    animate: boolean;
+  } | null>(null);
+  const surfaceSettleRanRef = useRef<number | null>(null);
   const [copyFailedRequestId, setCopyFailedRequestId] = useState<number | null>(
     null,
   );
@@ -143,9 +198,12 @@ export function Overlay() {
         requestId: previewRef.current.requestId,
         phase:
           previewRef.current.phase === "capturing" ||
+          previewRef.current.phase === "loadingModel" ||
+          previewRef.current.phase === "thinking" ||
           previewRef.current.phase === "translating"
             ? "loading"
             : "settled",
+        revealMode: "morph",
         loadingGeometry: null,
         dismissReason: null,
       }
@@ -217,7 +275,12 @@ export function Overlay() {
 
   const cancelPendingExplanation = useCallback(() => {
     const load = explanationLoadStateRef.current;
-    if (load.status !== "loading" || load.requestId === null) return;
+    if (
+      (load.status !== "loading" && load.status !== "streaming") ||
+      load.requestId === null
+    ) {
+      return;
+    }
     const attemptId = explanationLoadSequenceRef.current;
     explanationLoadSequenceRef.current += 1;
     commitExplanationLoadState(idleExplanationLoadState());
@@ -250,7 +313,11 @@ export function Overlay() {
 
   const releaseExplanationPin = useCallback((requestId: number) => {
     if (previewRef.current) return;
-    const hovered = copyHoldRef.current === requestId || interactingRef.current || (overlayRef.current?.matches(":hover") ?? false);
+    const hovered =
+      pinnedRef.current === requestId ||
+      copyHoldRef.current === requestId ||
+      interactingRef.current ||
+      (overlayRef.current?.matches(":hover") ?? false);
     void setOverlayHovered(requestId, hovered);
   }, []);
 
@@ -265,8 +332,9 @@ export function Overlay() {
       deliveryErrorReportedRef.current = true;
       const failurePayload: CapturePayload = {
         ...waitingPayload,
+        uiLanguage: uiLanguageRef.current,
         errorCode: "OVERLAY_IPC_FAILED",
-        errorMessage: "界面通信未连接，请重新启动 Translay",
+        errorMessage: uiCopy(uiLanguageRef.current).overlay.ipcFailed,
       };
       payloadRef.current = failurePayload;
       setPayload(failurePayload);
@@ -288,55 +356,161 @@ export function Overlay() {
       return true;
     }
     if (next.requestId > current.requestId) {
-      retryLayoutRequestRef.current = current.phase === "translationFailed" &&
-        retryRequestRef.current === current.requestId && next.phase === "translating"
-        ? next.requestId : null;
+      const carry = modeSwitchCarryRef.current;
+      const fromModeSwitch = carry?.fromRequestId === current.requestId;
+      modeSwitchCarryRef.current = null;
+      const fromRetry =
+        current.phase === "translationFailed" &&
+        retryRequestRef.current === current.requestId;
+      retryLayoutRequestRef.current =
+        (fromRetry || fromModeSwitch) &&
+        (next.phase === "translating" ||
+          next.phase === "thinking" ||
+          next.phase === "loadingModel")
+          ? next.requestId
+          : null;
+      if (fromModeSwitch && carry?.wasPinned) {
+        pinnedRef.current = next.requestId;
+        setPinnedRequestId(next.requestId);
+        if (!previewRef.current) {
+          void setOverlayHovered(next.requestId, true);
+        }
+      } else if (pinnedRef.current !== null && pinnedRef.current !== next.requestId) {
+        pinnedRef.current = null;
+        setPinnedRequestId(null);
+      }
     }
-    if (shouldBridgeLoadingToResult(current, next)) {
+    if (isStreamingTranslation(next)) {
+      const firstStreamFrame =
+        next.requestId !== current.requestId || !isStreamingTranslation(current);
+      setStreamedRequestId(next.requestId);
+      setStreamTypingDoneRequestId((done) =>
+        done === next.requestId ? null : done,
+      );
+      if (firstStreamFrame) {
+        const canMorphFromPill =
+          ENABLE_STAGED_REVEAL &&
+          current.requestId === next.requestId &&
+          (current.phase === "translating" ||
+            current.phase === "thinking" ||
+            current.phase === "loadingModel");
+        window.clearTimeout(departingStatusTimerRef.current);
+        if (canMorphFromPill) {
+          const loadingGeometry =
+            loadingGeometryRef.current?.requestId === next.requestId
+              ? loadingGeometryRef.current.geometry
+              : null;
+          setFastRevealRequestId(null);
+          pendingRevealAcknowledgementRef.current = null;
+          dispatchMotion({
+            type: "prepare",
+            requestId: next.requestId,
+            loadingGeometry,
+          });
+          const bridge = {
+            requestId: current.requestId,
+            text: statusText(current, uiLanguageRef.current),
+          };
+          setDepartingStatus(bridge);
+          departingStatusTimerRef.current = window.setTimeout(() => {
+            setDepartingStatus((visible) =>
+              visible?.requestId === bridge.requestId ? null : visible,
+            );
+          }, 320);
+        } else {
+          setDepartingStatus(null);
+          pendingRevealAcknowledgementRef.current = null;
+          setFastRevealRequestId(next.requestId);
+          dispatchMotion({
+            type: "settle-immediately",
+            requestId: next.requestId,
+          });
+        }
+      } else {
+        // Keep an in-flight pill->streaming morph uninterrupted while tokens arrive.
+        const phase = motionStateRef.current.phase;
+        if (phase !== "preparing" && phase !== "revealing") {
+          dispatchMotion({
+            type: "settle-immediately",
+            requestId: next.requestId,
+          });
+        }
+      }
+    } else if (shouldBridgeLoadingToResult(current, next)) {
       const loadingGeometry =
         loadingGeometryRef.current?.requestId === next.requestId
           ? loadingGeometryRef.current.geometry
           : null;
-      const animate = ENABLE_STAGED_REVEAL && shouldAnimateLoadingResult(
-        loadingStartedRef.current?.requestId === next.requestId
-          ? performance.now() - loadingStartedRef.current.at : 0,
-      );
-      dispatchMotion(
-        animate
-          ? {
-              type: "prepare",
-              requestId: next.requestId,
-              loadingGeometry,
-            }
-          : { type: "settle-immediately", requestId: next.requestId },
-      );
-      pendingRevealAcknowledgementRef.current = animate
-        ? next.requestId
-        : null;
+      const pillAlreadyVisible =
+        current.phase === "loadingModel" ||
+        current.phase === "thinking" ||
+        current.elapsedMs >= 240;
+      const morphFromPill =
+        ENABLE_STAGED_REVEAL &&
+        (pillAlreadyVisible ||
+          shouldAnimateLoadingResult(
+            loadingStartedRef.current?.requestId === next.requestId
+              ? performance.now() - loadingStartedRef.current.at
+              : 0,
+          ));
+      setFastRevealRequestId(null);
+      if (ENABLE_STAGED_REVEAL) {
+        dispatchMotion(
+          morphFromPill
+            ? {
+                type: "prepare",
+                requestId: next.requestId,
+                loadingGeometry,
+              }
+            : {
+                type: "prepare-unfurl",
+                requestId: next.requestId,
+              },
+        );
+        pendingRevealAcknowledgementRef.current = next.requestId;
+      } else {
+        dispatchMotion({ type: "settle-immediately", requestId: next.requestId });
+        pendingRevealAcknowledgementRef.current = null;
+      }
       window.clearTimeout(departingStatusTimerRef.current);
       const bridge = {
         requestId: current.requestId,
-        text: statusText(current),
+        text: statusText(current, uiLanguageRef.current),
       };
-      setDepartingStatus(animate ? bridge : null);
+      setDepartingStatus(morphFromPill ? bridge : null);
       departingStatusTimerRef.current = window.setTimeout(() => {
         setDepartingStatus((visible) =>
           visible?.requestId === bridge.requestId ? null : visible,
         );
-      }, 200);
+      }, 320);
     } else if (next.requestId > current.requestId) {
       window.clearTimeout(departingStatusTimerRef.current);
       setDepartingStatus(null);
-      pendingRevealAcknowledgementRef.current = null;
       const nextIsLoading =
-        next.phase === "capturing" || next.phase === "translating";
-      dispatchMotion(
-        nextIsLoading
-          ? { type: "loading", requestId: next.requestId }
-          : { type: "settle-immediately", requestId: next.requestId },
-      );
+        next.phase === "capturing" ||
+        next.phase === "loadingModel" ||
+        next.phase === "thinking" ||
+        next.phase === "translating";
+      setFastRevealRequestId(null);
+      if (nextIsLoading) {
+        pendingRevealAcknowledgementRef.current = null;
+        dispatchMotion({ type: "loading", requestId: next.requestId });
+      } else if (ENABLE_STAGED_REVEAL) {
+        // Direct / fast / cached results always stage 2 transparent frames +
+        // exact height fit before playing the 0.5x Paper Unfurl from frame 0.
+        pendingRevealAcknowledgementRef.current = next.requestId;
+        dispatchMotion({ type: "prepare-unfurl", requestId: next.requestId });
+      } else {
+        pendingRevealAcknowledgementRef.current = null;
+        dispatchMotion({ type: "settle-immediately", requestId: next.requestId });
+      }
     }
     payloadRef.current = applyPayload(current, next);
+    if (payloadRef.current.uiLanguage) {
+      const nextLang = normalizeUiLanguage(payloadRef.current.uiLanguage);
+      uiLanguageRef.current = nextLang;
+      setUiLanguage(nextLang);
+    }
     setPayload(payloadRef.current);
     setCopiedRequestId((current) =>
       current === payloadRef.current.requestId ? current : null,
@@ -550,6 +724,8 @@ export function Overlay() {
     let disposed = false;
     let unlistenCapture: UnlistenFn | undefined;
     let unlistenDismiss: UnlistenFn | undefined;
+    let unlistenExplanationStream: UnlistenFn | undefined;
+    let unlistenLanguage: UnlistenFn | undefined;
     let detachLifecycle: (() => void) | undefined;
 
     const synchronizeAndPoll = () => {
@@ -559,6 +735,24 @@ export function Overlay() {
     };
     const initialize = async () => {
       try {
+        void getUiLanguage()
+          .then((lang) => {
+            if (!disposed) {
+              uiLanguageRef.current = lang;
+              setUiLanguage(lang);
+            }
+          })
+          .catch(() => {});
+        const disposeLanguageListener = await onUiLanguageChanged((lang) => {
+          if (disposed) return;
+          uiLanguageRef.current = lang;
+          setUiLanguage(lang);
+        });
+        if (disposed) {
+          disposeLanguageListener();
+          return;
+        }
+        unlistenLanguage = disposeLanguageListener;
         const disposeListener = await onCaptureResult(synchronizeAndPoll);
         if (disposed) {
           disposeListener();
@@ -573,6 +767,7 @@ export function Overlay() {
             ) {
               const explanation = explanationStateRef.current;
               if (
+                pinnedRef.current === requestId ||
                 copyHoldRef.current === requestId ||
                 interactingRef.current ||
                 overlayRef.current?.matches(":hover") ||
@@ -595,6 +790,31 @@ export function Overlay() {
           return;
         }
         unlistenDismiss = disposeDismissListener;
+        const disposeExplanationStream = await onExplanationStream(
+          ({ requestId, attemptId, content }) => {
+            if (
+              disposed ||
+              attemptId !== explanationLoadSequenceRef.current ||
+              requestId !== payloadRef.current.requestId
+            ) {
+              return;
+            }
+            const nextLoad = applyExplanationStream(
+              explanationLoadStateRef.current,
+              payloadRef.current.requestId,
+              requestId,
+              content,
+            );
+            if (nextLoad !== explanationLoadStateRef.current) {
+              commitExplanationLoadState(nextLoad);
+            }
+          },
+        );
+        if (disposed) {
+          disposeExplanationStream();
+          return;
+        }
+        unlistenExplanationStream = disposeExplanationStream;
         await notifyOverlayFrontendReady();
         detachLifecycle = attachLifecycleSynchronization(
           document,
@@ -616,11 +836,13 @@ export function Overlay() {
       disposed = true;
       unlistenCapture?.();
       unlistenDismiss?.();
+      unlistenExplanationStream?.();
+      unlistenLanguage?.();
       detachLifecycle?.();
       pollingRef.current?.();
       pollingRef.current = undefined;
     };
-  }, [reportDeliveryError, startPolling, syncLatestCapture]);
+  }, [commitExplanationLoadState, reportDeliveryError, startPolling, syncLatestCapture]);
 
   const dismiss = useCallback(() => {
     const requestId = payloadRef.current.requestId;
@@ -650,11 +872,152 @@ export function Overlay() {
       }
       const explanation = explanationStateRef.current;
       const keepVisible =
+        pinnedRef.current === requestId ||
         copyHoldRef.current === requestId ||
         (explanation.requestId === requestId && explanation.phase !== "closed");
       void setOverlayHovered(requestId, keepVisible ? true : hovered);
     }
   }, []);
+
+  const togglePin = useCallback(() => {
+    const requestId = payloadRef.current.requestId;
+    if (requestId <= 0 || payloadRef.current.phase !== "translated") return;
+    const nextPinned = pinnedRef.current !== requestId;
+    pinnedRef.current = nextPinned ? requestId : null;
+    setPinnedRequestId(nextPinned ? requestId : null);
+    if (nextPinned && motionStateRef.current.dismissReason === "automatic") {
+      dispatchMotion({ type: "cancel-dismiss", requestId });
+    }
+    if (!previewRef.current) {
+      const explanation = explanationStateRef.current;
+      const keepVisible =
+        nextPinned ||
+        copyHoldRef.current === requestId ||
+        interactingRef.current ||
+        (overlayRef.current?.matches(":hover") ?? false) ||
+        (explanation.requestId === requestId && explanation.phase !== "closed");
+      void setOverlayHovered(requestId, keepVisible);
+    }
+  }, []);
+
+  const switchMode = useCallback(() => {
+    const current = payloadRef.current;
+    if (
+      modeSwitchRequestRef.current === current.requestId ||
+      !canSwitchTranslationMode(current)
+    ) {
+      return;
+    }
+    const nextMode = alternateTranslationMode(current.translationMode);
+    if (previewRef.current) {
+      applyLatestPayload({
+        ...current,
+        translationMode: nextMode,
+        toneNote: nextMode === "academic" ? null : current.toneNote,
+      });
+      return;
+    }
+    modeSwitchRequestRef.current = current.requestId;
+    modeSwitchCarryRef.current = {
+      fromRequestId: current.requestId,
+      wasPinned: pinnedRef.current === current.requestId,
+    };
+    setModeSwitchingRequestId(current.requestId);
+    resetExplanationState();
+    setCopiedRequestId(null);
+    setCopyFailedRequestId(null);
+    void retranslateWithMode(current.requestId, nextMode)
+      .then(() => syncLatestCapture())
+      .catch(() => {
+        if (payloadRef.current.requestId !== current.requestId) return;
+        modeSwitchCarryRef.current = null;
+        applyLatestPayload({
+          ...current,
+          errorMessage: uiCopy(uiLanguageRef.current).overlay.modeSwitchFailed,
+        });
+      })
+      .finally(() => {
+        if (modeSwitchRequestRef.current !== current.requestId) return;
+        modeSwitchRequestRef.current = null;
+        setModeSwitchingRequestId(null);
+      });
+  }, [applyLatestPayload, resetExplanationState, syncLatestCapture]);
+
+  const stopHeaderDrag = useCallback(() => {
+    const session = dragSessionRef.current;
+    if (!session) return;
+    dragSessionRef.current = null;
+    if (session.frame) {
+      window.cancelAnimationFrame(session.frame);
+    }
+    setDragging(false);
+    if (!previewRef.current) {
+      void endOverlayDrag(session.requestId).catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => () => stopHeaderDrag(), [stopHeaderDrag, payload.requestId]);
+
+  const handleHeaderPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      if (
+        event.button !== 0 ||
+        previewRef.current ||
+        payloadRef.current.requestId <= 0 ||
+        (event.target as HTMLElement).closest("button")
+      ) {
+        return;
+      }
+      const requestId = payloadRef.current.requestId;
+      try {
+        event.currentTarget.setPointerCapture(event.pointerId);
+      } catch {
+        // Synthetic pointer events in tests may not support capture.
+      }
+      dragSessionRef.current = {
+        requestId,
+        pointerId: event.pointerId,
+        frame: 0,
+      };
+      setDragging(true);
+      void beginOverlayDrag(requestId).catch(() => {});
+    },
+    [],
+  );
+
+  const handleHeaderPointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      const session = dragSessionRef.current;
+      if (!session || session.pointerId !== event.pointerId) return;
+      if ((event.buttons & 1) === 0) {
+        stopHeaderDrag();
+        return;
+      }
+      if (session.frame) return;
+      session.frame = window.requestAnimationFrame(() => {
+        if (dragSessionRef.current !== session) return;
+        session.frame = 0;
+        void updateOverlayDrag(session.requestId).catch(() => {});
+      });
+    },
+    [stopHeaderDrag],
+  );
+
+  const handleHeaderPointerUp = useCallback(
+    (event: ReactPointerEvent<HTMLElement>) => {
+      const session = dragSessionRef.current;
+      if (!session || session.pointerId !== event.pointerId) return;
+      try {
+        if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+          event.currentTarget.releasePointerCapture(event.pointerId);
+        }
+      } catch {
+        // Ignore release errors on detached elements.
+      }
+      stopHeaderDrag();
+    },
+    [stopHeaderDrag],
+  );
 
   const completeDismiss = useCallback(async (requestId: number) => {
     const current = motionStateRef.current;
@@ -671,6 +1034,8 @@ export function Overlay() {
       // The native reply can arrive after a different selection has opened.
       if (payloadRef.current.requestId !== requestId) return;
       if (hidden) {
+        pinnedRef.current = null;
+        setPinnedRequestId(null);
         resetExplanationState();
         dispatchMotion({ type: "hidden", requestId });
       } else {
@@ -697,7 +1062,10 @@ export function Overlay() {
     setCopyFailedRequestId(null);
     void retryCapture(current.requestId).then(() => syncLatestCapture()).catch(() => {
       if (payloadRef.current.requestId !== current.requestId) return;
-      applyLatestPayload({ ...current, errorMessage: "未能开始重试，请再试一次" });
+      applyLatestPayload({
+        ...current,
+        errorMessage: uiCopy(uiLanguageRef.current).overlay.retryFailed,
+      });
     }).finally(() => {
       if (retryRequestRef.current !== current.requestId) return;
       retryRequestRef.current = null;
@@ -771,7 +1139,9 @@ export function Overlay() {
               explanationLoadStateRef.current,
               currentRequestId,
               requestId,
-              "当前译文已失效，请重新划词",
+              uiLanguageRef.current === "en"
+                ? "Translation expired. Please select text again."
+                : "当前译文已失效，请重新划词",
             );
             if (failed !== explanationLoadStateRef.current) {
               commitExplanationLoadState(failed);
@@ -794,7 +1164,7 @@ export function Overlay() {
             explanationLoadStateRef.current,
             payloadRef.current.requestId,
             requestId,
-            explanationErrorMessage(error),
+            explanationErrorMessage(error, uiLanguageRef.current),
           );
           if (failed !== explanationLoadStateRef.current) {
             commitExplanationLoadState(failed);
@@ -820,7 +1190,9 @@ export function Overlay() {
     }
 
     try {
-      await copyTranslationToClipboard(formatExplanationForCopy(current.content));
+      await copyTranslationToClipboard(
+        formatExplanationForCopy(current.content, uiLanguageRef.current),
+      );
       setExplanationCopyFailedRequestId(null);
       setExplanationCopiedRequestId(current.requestId);
     } catch {
@@ -1044,8 +1416,13 @@ export function Overlay() {
     payload.phase === "captureFailed" ||
     payload.phase === "translationFailed";
   const isTranslated = payload.phase === "translated";
+  const isStreaming = isStreamingTranslation(payload);
   const isLoading =
-    payload.phase === "capturing" || payload.phase === "translating";
+    payload.phase === "capturing" ||
+    payload.phase === "loadingModel" ||
+    payload.phase === "thinking" ||
+    payload.phase === "translating";
+  const pinned = pinnedRequestId === payload.requestId && payload.requestId > 0;
   const explanationPhase: ExplanationPhase =
     explanationState.requestId === payload.requestId &&
     shouldShowExplanationAction(payload)
@@ -1059,7 +1436,7 @@ export function Overlay() {
     !payload.text.includes("\n") &&
     Array.from(payload.text).length <= 18;
   useLayoutEffect(() => {
-    if (!isCompact || payload.translationMode !== "conversational") return;
+    if (!isCompact) return;
     const translation = overlayRef.current?.querySelector<HTMLElement>(".translation");
     if (!translation) return;
     const checkWidth = () => {
@@ -1081,6 +1458,10 @@ export function Overlay() {
       : isLoading
         ? "loading"
         : "settled";
+  const activeRevealMode =
+    motionState.requestId === payload.requestId
+      ? motionState.revealMode
+      : "morph";
   const targetGeometry = readWindowGeometry(window);
   const revealOrigin = calculateRevealOrigin(
     motionState.requestId === payload.requestId
@@ -1107,10 +1488,13 @@ export function Overlay() {
     "--translation-overlay-height": `${
       explanationBaseHeightRef.current ?? window.innerHeight
     }px`,
+    ...(surfaceSettle?.requestId === payload.requestId
+      ? { "--surface-settle-height": `${surfaceSettle.heightPx}px` }
+      : {}),
   } as CSSProperties;
 
   useLayoutEffect(() => {
-    if (!isLoading || payload.requestId === 0) return;
+    if (!isLoading || isStreaming || payload.requestId === 0) return;
     if (loadingStartedRef.current?.requestId !== payload.requestId) {
       loadingStartedRef.current = { requestId: payload.requestId, at: performance.now() };
     }
@@ -1164,16 +1548,41 @@ export function Overlay() {
     const contentHeight = measurement.scrollHeight;
     measurement.remove();
 
+    let toneNoteExtra = 0;
+    const toneNoteEl = overlay.querySelector<HTMLElement>(".tone-note");
+    if (toneNoteEl) {
+      const toneStyle = window.getComputedStyle(toneNoteEl);
+      const toneMeasure = toneNoteEl.cloneNode(true) as HTMLElement;
+      toneMeasure.style.position = "fixed";
+      toneMeasure.style.left = "-10000px";
+      toneMeasure.style.top = "0";
+      toneMeasure.style.width = `${overlay.clientWidth}px`;
+      toneMeasure.style.margin = "0";
+      toneMeasure.style.height = "auto";
+      toneMeasure.style.visibility = "hidden";
+      document.body.appendChild(toneMeasure);
+      const toneHeight = toneMeasure.offsetHeight;
+      toneMeasure.remove();
+      toneNoteExtra = Math.max(
+        0,
+        toneHeight +
+          (Number.parseFloat(toneStyle.marginTop) || 0) +
+          (Number.parseFloat(toneStyle.marginBottom) || 0),
+      );
+    }
+
     const desiredHeight = isCompact
       ? verticalChrome +
         Math.max(status.offsetHeight, tools.offsetHeight, contentHeight) +
-        18
+        2
       : verticalChrome +
         header.offsetHeight +
         Number.parseFloat(translationStyle.marginTop) +
         contentHeight +
-        18;
-    return Math.max(60, Math.min(320, Math.ceil(desiredHeight)));
+        toneNoteExtra +
+        3;
+    const minHeight = isCompact ? 38 : 60;
+    return Math.max(minHeight, Math.min(280, Math.ceil(desiredHeight)));
   }, [isCompact]);
 
   useLayoutEffect(() => {
@@ -1188,13 +1597,15 @@ export function Overlay() {
     let measureFrame = 0;
     let firstSettleFrame = 0;
     let secondSettleFrame = 0;
+    let thirdSettleFrame = 0;
     let cancelled = false;
     const beginReveal = () => {
       dispatchMotion({ type: "reveal", requestId: payload.requestId });
     };
 
     measureFrame = window.requestAnimationFrame(() => {
-      const desiredHeight = measureDesiredHeight();
+      // Streaming promotion already sized the window to the calibrated target height.
+      const desiredHeight = isStreaming ? null : measureDesiredHeight();
       const fit =
         desiredHeight !== null &&
         Math.abs(window.innerHeight - desiredHeight) > 2
@@ -1207,11 +1618,13 @@ export function Overlay() {
         })
         .finally(() => {
           if (cancelled) return;
-          // The native window has reached its final bounds. Commit two stable
-          // transparent frames before materializing the visual surface.
+          // Commit stable transparent frames after native window wake/resize
+          // so even instant cache hits start their Silk Paper Scroll at frame 0.
           firstSettleFrame = window.requestAnimationFrame(() => {
             overlayRef.current?.getBoundingClientRect();
-            secondSettleFrame = window.requestAnimationFrame(beginReveal);
+            secondSettleFrame = window.requestAnimationFrame(() => {
+              thirdSettleFrame = window.requestAnimationFrame(beginReveal);
+            });
           });
         });
     });
@@ -1225,6 +1638,7 @@ export function Overlay() {
       window.cancelAnimationFrame(measureFrame);
       window.cancelAnimationFrame(firstSettleFrame);
       window.cancelAnimationFrame(secondSettleFrame);
+      window.cancelAnimationFrame(thirdSettleFrame);
       window.clearTimeout(safetyTimer);
     };
   }, [
@@ -1269,18 +1683,192 @@ export function Overlay() {
     if (
       previewRef.current ||
       payload.requestId === 0 ||
+      explanationPhase !== "open" ||
+      explanationLoadState.requestId !== payload.requestId ||
+      explanationLoadState.status === "idle" ||
+      explanationLoadState.status === "loading"
+    ) {
+      return;
+    }
+
+    const baseHeight = explanationBaseHeightRef.current;
+    if (baseHeight === null) return;
+
+    const fitExplanation = () => {
+      const panel =
+        overlayRef.current?.querySelector<HTMLElement>("#explanation-panel");
+      const header = panel?.querySelector<HTMLElement>(".explanation-header");
+      const content = panel?.querySelector<HTMLElement>(".explanation-content");
+      if (!panel || !header || !content) return;
+
+      const panelStyle = window.getComputedStyle(panel);
+      const verticalChrome =
+        Number.parseFloat(panelStyle.paddingTop) +
+        Number.parseFloat(panelStyle.paddingBottom) +
+        Number.parseFloat(panelStyle.borderTopWidth) +
+        Number.parseFloat(panelStyle.borderBottomWidth);
+
+      let measuredContent = 76;
+      if (!content.classList.contains("explanation-feedback")) {
+        const measurement = content.cloneNode(true) as HTMLElement;
+        measurement.style.position = "fixed";
+        measurement.style.left = "-10000px";
+        measurement.style.top = "0";
+        measurement.style.width = `${content.clientWidth}px`;
+        measurement.style.height = "auto";
+        measurement.style.minHeight = "0";
+        measurement.style.flex = "none";
+        measurement.style.overflow = "visible";
+        measurement.style.visibility = "hidden";
+        document.body.appendChild(measurement);
+        measuredContent = measurement.scrollHeight;
+        measurement.remove();
+      }
+      const contentStyle = window.getComputedStyle(content);
+      const marginTop = Number.parseFloat(contentStyle.marginTop) || 0;
+      const desiredPanel = Math.max(
+        EXPLANATION_PANEL_MIN_HEIGHT,
+        Math.min(
+          EXPLANATION_PANEL_MAX_HEIGHT,
+          Math.ceil(verticalChrome + header.offsetHeight + marginTop + measuredContent + 3),
+        ),
+      );
+      const desiredTotal = Math.min(
+        EXPLANATION_EXPANDED_MAX_TOTAL_HEIGHT,
+        baseHeight + EXPLANATION_PANEL_GAP + desiredPanel,
+      );
+      if (Math.abs(window.innerHeight - desiredTotal) > 4) {
+        void fitOverlayHeight(payload.requestId, desiredTotal, true);
+      }
+    };
+
+    const timer = window.setTimeout(
+      fitExplanation,
+      explanationLoadState.status === "streaming" ? 45 : 35,
+    );
+    return () => window.clearTimeout(timer);
+  }, [
+    explanationLoadState,
+    explanationPhase,
+    payload.requestId,
+  ]);
+
+  const wasStreamed = streamedRequestId === payload.requestId;
+  const streamSettled =
+    wasStreamed &&
+    isTranslated &&
+    streamTypingDoneRequestId === payload.requestId;
+
+  useEffect(() => {
+    setSurfaceSettle((prev) =>
+      prev && prev.requestId !== payload.requestId ? null : prev,
+    );
+  }, [payload.requestId]);
+
+  // Smooth Tier-2 `.overlay-surface` height settle once a streamed translation finishes typing.
+  useLayoutEffect(() => {
+    if (
+      previewRef.current ||
+      payload.requestId === 0 ||
+      !streamSettled ||
+      explanationExpanded ||
+      activeMotionPhase !== "settled" ||
+      surfaceSettleRanRef.current === payload.requestId
+    ) {
+      return;
+    }
+    surfaceSettleRanRef.current = payload.requestId;
+    const requestId = payload.requestId;
+    const currentHeight = window.innerHeight;
+    const desiredHeight = measureDesiredHeight();
+    if (desiredHeight === null) return;
+    const delta = desiredHeight - currentHeight;
+    if (Math.abs(delta) <= 18) return;
+
+    let cancelled = false;
+    let frame1 = 0;
+    let frame2 = 0;
+    let finishTimer = 0;
+
+    if (delta < 0) {
+      // Gentle shrink: glide visual glass surface up 460ms first, then silently trim transparent HWND.
+      setSurfaceSettle({ requestId, heightPx: currentHeight + 2, animate: false });
+      frame1 = window.requestAnimationFrame(() => {
+        if (cancelled) return;
+        setSurfaceSettle({ requestId, heightPx: desiredHeight + 2, animate: true });
+        finishTimer = window.setTimeout(() => {
+          if (cancelled) return;
+          void fitOverlayHeight(requestId, desiredHeight, true)
+            .catch(() => {})
+            .finally(() => {
+              if (!cancelled) {
+                setSurfaceSettle((cur) =>
+                  cur?.requestId === requestId ? null : cur,
+                );
+              }
+            });
+        }, 485);
+      });
+    } else {
+      // Gentle downward extend: pin visual surface, expand transparent HWND silently, then glide surface down 460ms.
+      setSurfaceSettle({ requestId, heightPx: currentHeight + 2, animate: false });
+      void fitOverlayHeight(requestId, desiredHeight, true)
+        .catch(() => false)
+        .finally(() => {
+          if (cancelled) return;
+          frame1 = window.requestAnimationFrame(() => {
+            frame2 = window.requestAnimationFrame(() => {
+              if (cancelled) return;
+              setSurfaceSettle({
+                requestId,
+                heightPx: desiredHeight + 2,
+                animate: true,
+              });
+              finishTimer = window.setTimeout(() => {
+                if (!cancelled) {
+                  setSurfaceSettle((cur) =>
+                    cur?.requestId === requestId ? null : cur,
+                  );
+                }
+              }, 485);
+            });
+          });
+        });
+    }
+
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(frame1);
+      window.cancelAnimationFrame(frame2);
+      window.clearTimeout(finishTimer);
+    };
+  }, [
+    activeMotionPhase,
+    explanationExpanded,
+    measureDesiredHeight,
+    payload.requestId,
+    streamSettled,
+  ]);
+
+  useLayoutEffect(() => {
+    if (
+      previewRef.current ||
+      payload.requestId === 0 ||
       isLoading ||
+      isStreaming ||
+      wasStreamed ||
       explanationExpanded ||
       activeMotionPhase !== "settled"
     ) {
       return;
     }
 
+    // Non-streamed cards do one gentle post-settle fit if fonts/KaTeX shifted height.
     const fitToContent = () => {
       const desiredHeight = measureDesiredHeight();
       if (
         desiredHeight !== null &&
-        Math.abs(window.innerHeight - desiredHeight) > 2
+        Math.abs(window.innerHeight - desiredHeight) > 4
       ) {
         // Once readable, keep its current position; native code still clamps
         // the resized surface to the monitor's work area when necessary.
@@ -1288,8 +1876,8 @@ export function Overlay() {
       }
     };
     const timers = [
-      window.setTimeout(fitToContent, 40),
-      window.setTimeout(fitToContent, 220),
+      window.setTimeout(fitToContent, 60),
+      window.setTimeout(fitToContent, 240),
     ];
 
     return () => timers.forEach((timer) => window.clearTimeout(timer));
@@ -1297,22 +1885,44 @@ export function Overlay() {
     activeMotionPhase,
     explanationExpanded,
     isLoading,
+    isStreaming,
     measureDesiredHeight,
     payload.phase,
     payload.requestId,
     payload.text,
+    wasStreamed,
   ]);
+
+  const handleStreamTypingComplete = useCallback((requestId: number) => {
+    setStreamTypingDoneRequestId((current) =>
+      current === requestId ? current : requestId,
+    );
+  }, []);
 
   return (
     <OverlayView
       overlayRef={overlayRef}
       payload={payload}
+      language={uiLanguage}
       activeMotionPhase={activeMotionPhase}
+      revealMode={activeRevealMode}
       motionStyle={motionStyle}
       isCompact={isCompact}
       isTranslated={isTranslated}
       isFailure={isFailure}
       isLoading={isLoading}
+      isStreaming={isStreaming}
+      wasStreamed={wasStreamed}
+      streamSettled={streamSettled}
+      surfaceHeightPinned={surfaceSettle?.requestId === payload.requestId}
+      surfaceSettling={
+        surfaceSettle?.requestId === payload.requestId && surfaceSettle.animate
+      }
+      onStreamTypingComplete={handleStreamTypingComplete}
+      fastReveal={fastRevealRequestId === payload.requestId}
+      pinned={pinned}
+      modeSwitching={modeSwitchingRequestId === payload.requestId}
+      dragging={dragging}
       retainRetryLayout={retryLayoutRequestRef.current === payload.requestId && isLoading}
       copied={copied}
       copyFailed={copyFailed}
@@ -1344,6 +1954,11 @@ export function Overlay() {
         }
       }}
       onCopy={() => void copyTranslation()}
+      onTogglePin={togglePin}
+      onSwitchMode={switchMode}
+      onHeaderPointerDown={handleHeaderPointerDown}
+      onHeaderPointerMove={handleHeaderPointerMove}
+      onHeaderPointerUp={handleHeaderPointerUp}
       onToggleExplanation={toggleExplanation}
       onCloseExplanation={closeExplanation}
       onCopyExplanation={() => void copyExplanation()}

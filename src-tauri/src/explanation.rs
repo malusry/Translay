@@ -65,12 +65,25 @@ pub struct ExplanationTerm {
 }
 
 impl ExplanationContent {
-    pub fn normalized(mut self) -> Result<Self, String> {
-        self.core_explanation = self.core_explanation.trim().to_owned();
+    #[cfg(test)]
+    pub fn normalized(self) -> Result<Self, String> {
+        self.normalized_for(crate::model_config::UiLanguage::ZhCn)
+    }
+
+    pub fn normalized_for(
+        mut self,
+        language: crate::model_config::UiLanguage,
+    ) -> Result<Self, String> {
+        self.core_explanation =
+            crate::tone_translation::sanitize_model_text(&self.core_explanation);
         if self.core_explanation.is_empty() {
-            return Err("模型返回的解释缺少核心内容，请重试".to_owned());
+            return Err(if language.is_english() {
+                "Explanation response is missing core content. Please try again.".to_owned()
+            } else {
+                "模型返回的解释缺少核心内容，请重试".to_owned()
+            });
         }
-        self.caveat = self.caveat.trim().to_owned();
+        self.caveat = crate::tone_translation::sanitize_model_text(&self.caveat);
         if self.caveat == self.core_explanation {
             self.caveat.clear();
         }
@@ -80,8 +93,8 @@ impl ExplanationContent {
             .into_iter()
             .filter_map(|term| {
                 let term_text = term.term.trim().to_owned();
-                let translation = term.translation.trim().to_owned();
-                let explanation = term.explanation.trim().to_owned();
+                let translation = crate::tone_translation::sanitize_model_text(&term.translation);
+                let explanation = crate::tone_translation::sanitize_model_text(&term.explanation);
                 (!term_text.is_empty()
                     && !explanation.is_empty()
                     && seen.insert(term_text.to_lowercase()))

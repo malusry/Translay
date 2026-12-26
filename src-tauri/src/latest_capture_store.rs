@@ -273,6 +273,7 @@ mod tests {
             language_profile: Some(crate::translation::LanguageProfile::analyze(text)),
             translation_mode: Some(crate::translation::TranslationMode::Conversational),
             tone_note: None,
+            ui_language: crate::model_config::UiLanguage::ZhCn,
         }
     }
 

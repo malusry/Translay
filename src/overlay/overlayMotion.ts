@@ -1,11 +1,14 @@
-export const MATERIALIZE_MIN_DURATION_MS = 300;
-export const MATERIALIZE_MEDIUM_DURATION_MS = 360;
-export const MATERIALIZE_MAX_DURATION_MS = 420;
-export const MATERIALIZE_SAFETY_PADDING_MS = 200;
-export const DISMISS_DURATION_MS = 630;
-export const DISMISS_SAFETY_TIMEOUT_MS = 820;
-export const LOADING_OVERLAY_WIDTH = 148;
-export const LOADING_OVERLAY_HEIGHT = 58;
+// Tier 2 (宣纸慢卷 · Silk Paper Scroll) timing tokens: unhurried 820ms unfurl & 780/840ms roll-up.
+export const MATERIALIZE_MIN_DURATION_MS = 740;
+export const MATERIALIZE_MEDIUM_DURATION_MS = 780;
+export const MATERIALIZE_MAX_DURATION_MS = 820;
+export const MATERIALIZE_SAFETY_PADDING_MS = 260;
+export const DISMISS_DURATION_MS = 840;
+export const DISMISS_SAFETY_TIMEOUT_MS = 1040;
+export const LOADING_OVERLAY_WIDTH = 116;
+export const LOADING_OVERLAY_HEIGHT = 38;
+// Quiet buffer before showing the loading pill (fast Gemma <210ms skips pill cleanly).
+export const LOADING_VISIBILITY_DELAY_MS = 210;
 
 export type WindowGeometry = {
   x: number;
@@ -78,8 +81,8 @@ export function calculateMaterializeTiming(
 
   return {
     durationMs,
-    contentDelayMs: Math.round(durationMs * 0.32),
-    controlsDelayMs: Math.round(durationMs * 0.58),
+    contentDelayMs: Math.round(durationMs * 0.27),
+    controlsDelayMs: Math.round(durationMs * 0.39),
   };
 }
 
@@ -95,8 +98,8 @@ function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(maximum, Math.max(minimum, value));
 }
 
-// Loading content starts appearing after 110ms in overlay.css. Do not replay
-// an unseen loading shell when a result arrives before that point.
+// Loading pill stays invisible during the quiet 200ms buffer in overlay.css so
+// ultra-fast local models unfurl directly without flashing an unseen loading pill.
 export function shouldAnimateLoadingResult(elapsedMs: number): boolean {
-  return elapsedMs >= 110;
+  return elapsedMs >= LOADING_VISIBILITY_DELAY_MS;
 }

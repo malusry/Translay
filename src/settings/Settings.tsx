@@ -10,6 +10,12 @@ import {
   useState,
 } from "react";
 import type {
+  GgufDirectoryScan,
+  GgufModelInfo,
+  GgufReasoningProfile,
+  LlamaRuntimeSnapshot,
+  LlamaServerInfo,
+  LocalLlamaConfig,
   ModelBackend,
   ModelConfigView,
   SaveModelConfigInput,
@@ -24,10 +30,16 @@ import {
   applyTranslationPreferences,
   connectionFeedbackMessage,
   connectionErrorMessage,
+  defaultLlamaRuntimeSnapshot,
+  defaultLocalLlamaConfig,
   draftSignature,
   hasUnsavedProviderChanges,
   isEditingActiveConfiguration,
+  isLlamaModelChanged,
+  isLlamaPendingRestart,
+  localModelDisplayName,
   localProviderPresets,
+  normalizeLocalPathKey,
   providerPresetForConfig,
   reasoningDescriptionForConfig,
   type ConnectionHealth,
@@ -43,17 +55,25 @@ import {
   type SettingsStatus,
   type SettingsViewProps,
 } from "./SettingsView";
+import {
+  nextUiLanguage,
+  normalizeUiLanguage,
+  presetDisplayLabel,
+  uiCopy,
+} from "../shared/i18n";
 import "../shared/uiFonts";
 import "./settings.css";
 
 const initialConfig: ModelConfigView = {
   backend: "local",
   mode: "conversational",
+  language: "zh-CN",
   reasoningEnabled: false,
   local: {
     baseUrl: "http://127.0.0.1:11434/v1",
     model: "",
   },
+  localLlama: defaultLocalLlamaConfig(),
   api: {
     baseUrl: "https://api.openai.com/v1",
     model: "",
@@ -72,16 +92,41 @@ type SettingsProps = Pick<SettingsViewProps, "windowChrome" | "readOnly" | "noti
 
 export function Settings({
   windowChrome, readOnly, notice, translationExtras,
-  initialSection = "model", ipc = settingsIpc,
+  initialSection, ipc = settingsIpc,
 }: SettingsProps = {}) {
   const {
-    activateModelBackend, clearModelApiKey, detectActiveLocalModel,
-    getModelApiKeyStatus, getModelConfig, hideSettingsWindow,
-    minimizeSettingsWindow, onModelBackendChanged, openProviderApiPortal,
-    saveModelProviderConfig, saveTranslationPreferences: saveTranslationPreferencesToBackend,
-    startSettingsDragging, testModelConnection,
+    activateModelBackend,
+    clearModelApiKey,
+    detectActiveLocalModel,
+    detectLocalLlamaServer,
+    getLlamaRuntimeStatus,
+    getModelApiKeyStatus,
+    getModelConfig,
+    hideSettingsWindow,
+    inspectLocalGgufFile,
+    minimizeSettingsWindow,
+    onLlamaRuntimeStatus,
+    onModelBackendChanged,
+    onSettingsDragState,
+    onSettingsPathDropped,
+    openProviderApiPortal,
+    pickGgufModelDirectory,
+    pickGgufModelFile,
+    pickLlamaServerFile,
+    resolveDroppedLocalPath,
+    saveLocalLlamaConfig,
+    saveModelProviderConfig,
+    saveTranslationPreferences: saveTranslationPreferencesToBackend,
+    scanLocalGgufDirectory,
+    setUiLanguage,
+    startLocalLlama,
+    startSettingsDragging,
+    stopLocalLlama,
+    testModelConnection,
   } = ipc;
-  const [section, setSection] = useState<SettingsSection>(initialSection);
+  const hasExplicitInitialSection = initialSection !== undefined;
+  const userSelectedSection = useRef(false);
+  const [section, setSection] = useState<SettingsSection>(initialSection ?? "model");
   const [config, setConfig] = useState(initialConfig);
   const [activeConfig, setActiveConfig] = useState<ModelConfigView | null>(null);
   const [apiKey, setApiKey] = useState("");
@@ -113,6 +158,30 @@ export function Settings({
     kind: "idle",
     message: "",
   });
+  const [llamaServer, setLlamaServer] = useState<LlamaServerInfo | null>(null);
+  const [llamaRuntime, setLlamaRuntime] = useState<LlamaRuntimeSnapshot>(
+    defaultLlamaRuntimeSnapshot,
+  );
+  const [singleGgufModel, setSingleGgufModel] = useState<GgufModelInfo | null>(
+    null,
+  );
+  const [selectedGgufProfile, setSelectedGgufProfile] =
+    useState<GgufReasoningProfile | null>(null);
+  const [ggufDirectoryScan, setGgufDirectoryScan] =
+    useState<GgufDirectoryScan | null>(null);
+  const [ggufScanning, setGgufScanning] = useState(false);
+  const [llamaDragOver, setLlamaDragOver] = useState(false);
+  const [llamaFeedback, setLlamaFeedback] = useState<SettingsStatus>({
+    kind: "idle",
+    message: "",
+  });
+  const llamaFeedbackTimer = useRef<number | null>(null);
+  const ggufScanRequest = useRef(0);
+  const ggufProfileRequest = useRef(0);
+  const sectionRef = useRef(section);
+  sectionRef.current = section;
+  const configRef = useRef(config);
+  configRef.current = config;
 
   const invalidateConnectionTest = useCallback(() => {
     connectionTestRequest.current += 1;
@@ -130,8 +199,16 @@ export function Settings({
   const connectionContext = useRef({ testSignature, testApiKey, activeSignature });
 
   useLayoutEffect(() => {
+    const micaRequested =
+      new URLSearchParams(window.location.search).get("mica") === "1";
+    if (micaRequested) {
+      document.documentElement.dataset.nativeMica = "true";
+    }
     connectionViewMounted.current = true;
     return () => {
+      if (micaRequested) {
+        delete document.documentElement.dataset.nativeMica;
+      }
       connectionViewMounted.current = false;
       connectionTestRequest.current += 1;
       connectionTestInFlight.current = false;
@@ -145,21 +222,114 @@ export function Settings({
     invalidateConnectionTest();
   }, [testSignature, testApiKey, activeSignature, invalidateConnectionTest]);
 
+  const flashLlamaFeedback = useCallback(
+    (kind: ConnectionHealth, message: string, persist = false) => {
+      if (llamaFeedbackTimer.current !== null) {
+        window.clearTimeout(llamaFeedbackTimer.current);
+        llamaFeedbackTimer.current = null;
+      }
+      setLlamaFeedback({ kind, message });
+      if (message && !persist) {
+        llamaFeedbackTimer.current = window.setTimeout(() => {
+          setLlamaFeedback((current) =>
+            current.message === message
+              ? { kind: "idle", message: "" }
+              : current,
+          );
+          llamaFeedbackTimer.current = null;
+        }, 2600);
+      }
+    },
+    [],
+  );
+
+  const hydrateLocalLlamaState = useCallback(
+    async (llama: LocalLlamaConfig) => {
+      try {
+        const [server, runtime] = await Promise.all([
+          detectLocalLlamaServer(llama.serverPath),
+          getLlamaRuntimeStatus(),
+        ]);
+        setLlamaServer(server);
+        setLlamaRuntime(runtime);
+      } catch {
+        // Non-fatal in preview/non-Windows environments.
+      }
+      if (llama.sourceKind === "directory" && llama.sourcePath.trim()) {
+        const request = ++ggufScanRequest.current;
+        setGgufScanning(true);
+        try {
+          const scan = await scanLocalGgufDirectory(llama.sourcePath);
+          if (request !== ggufScanRequest.current) return;
+          setGgufDirectoryScan(scan);
+          setSingleGgufModel(null);
+        } catch {
+          if (request !== ggufScanRequest.current) return;
+          setGgufDirectoryScan({
+            directory: llama.sourcePath,
+            models: [],
+            ignoredAuxiliary: [],
+          });
+        } finally {
+          if (request === ggufScanRequest.current) {
+            setGgufScanning(false);
+          }
+        }
+      } else if (llama.selectedModelPath.trim()) {
+        const request = ++ggufScanRequest.current;
+        setGgufDirectoryScan(null);
+        try {
+          const info = await inspectLocalGgufFile(llama.selectedModelPath);
+          if (request !== ggufScanRequest.current) return;
+          setSingleGgufModel(info);
+        } catch {
+          if (request !== ggufScanRequest.current) return;
+          setSingleGgufModel(null);
+        }
+      } else {
+        ggufScanRequest.current += 1;
+        setSingleGgufModel(null);
+        setGgufDirectoryScan(null);
+      }
+    },
+    [
+      detectLocalLlamaServer,
+      getLlamaRuntimeStatus,
+      inspectLocalGgufFile,
+      scanLocalGgufDirectory,
+    ],
+  );
+
   const load = useCallback(async () => {
     invalidateConnectionTest();
     try {
       const next = await getModelConfig();
-      setConfig(next);
-      setActiveConfig(next);
+      const llama = next.localLlama ?? defaultLocalLlamaConfig();
+      const normalized = { ...next, localLlama: llama };
+      setConfig(normalized);
+      setActiveConfig(normalized);
+      if (!hasExplicitInitialSection && !userSelectedSection.current) {
+        const activeConfigured =
+          normalized.backend === "local"
+            ? llama.selectedModelPath.trim().length > 0
+            : normalized.api.model.trim().length > 0 && normalized.hasApiKey;
+        setSection(activeConfigured ? "translation" : "model");
+      }
       setActiveHealth("idle");
       setTestedDraft(null);
       setConnectionStatus({ kind: "idle", message: "" });
       setEditingApiKey(false);
       setLoaded(true);
+      void hydrateLocalLlamaState(llama);
     } catch (error) {
       setStatus({ kind: "error", message: String(error) });
     }
-  }, [getModelConfig, invalidateConnectionTest]);
+  }, [
+    getModelConfig,
+    hasExplicitInitialSection,
+    hydrateLocalLlamaState,
+    invalidateConnectionTest,
+  ]);
 
   useEffect(() => {
     void load();
@@ -176,7 +346,9 @@ export function Settings({
         ...current,
         backend: payload.backend,
         mode: payload.mode,
+        language: normalizeUiLanguage(payload.language ?? current.language),
         reasoningEnabled: payload.reasoningEnabled,
+        localLlama: payload.localLlama ?? current.localLlama,
         localModels: payload.localModels,
         apiModels: payload.apiModels,
         hasApiKey: payload.hasApiKey,
@@ -225,9 +397,132 @@ export function Settings({
       if (statusFeedbackTimer.current !== null) {
         window.clearTimeout(statusFeedbackTimer.current);
       }
+      if (llamaFeedbackTimer.current !== null) {
+        window.clearTimeout(llamaFeedbackTimer.current);
+      }
     },
     [],
   );
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisteners: (() => void)[] = [];
+
+    void onLlamaRuntimeStatus((snapshot) => {
+      if (!disposed) {
+        setLlamaRuntime(snapshot);
+      }
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      })
+      .catch(() => {});
+
+    void onSettingsDragState((dragging) => {
+      if (!disposed) {
+        setLlamaDragOver(
+          dragging &&
+            sectionRef.current === "model" &&
+            configRef.current.backend === "local",
+        );
+      }
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      })
+      .catch(() => {});
+
+    void onSettingsPathDropped((droppedPath) => {
+      if (
+        disposed ||
+        readOnly ||
+        sectionRef.current !== "model" ||
+        configRef.current.backend !== "local"
+      ) {
+        return;
+      }
+      const currentLlama =
+        configRef.current.localLlama ?? defaultLocalLlamaConfig();
+      const lang = normalizeUiLanguage(configRef.current.language);
+      const llamaCopy = uiCopy(lang).settings.llama;
+      const request = ++ggufScanRequest.current;
+      setGgufScanning(true);
+      void resolveDroppedLocalPath(droppedPath)
+        .then(async (resolved) => {
+          if (disposed || request !== ggufScanRequest.current) return;
+          if (resolved.kind === "file") {
+            const nextLlama: LocalLlamaConfig = {
+              ...currentLlama,
+              sourceKind: "file",
+              sourcePath: resolved.model.path,
+              selectedModelPath: resolved.model.path,
+            };
+            const saved = await saveLocalLlamaConfig(nextLlama);
+            if (disposed || request !== ggufScanRequest.current) return;
+            setSingleGgufModel(resolved.model);
+            setGgufDirectoryScan(null);
+            setConfig(saved);
+            setActiveConfig(saved);
+            flashLlamaFeedback("success", llamaCopy.autoSaved);
+          } else {
+            const existing = resolved.scan.models.find(
+              (m) =>
+                normalizeLocalPathKey(m.path) ===
+                normalizeLocalPathKey(currentLlama.selectedModelPath),
+            );
+            const chosen = existing ?? resolved.scan.models[0] ?? null;
+            const nextLlama: LocalLlamaConfig = {
+              ...currentLlama,
+              sourceKind: "directory",
+              sourcePath: resolved.scan.directory,
+              selectedModelPath: chosen?.path ?? "",
+            };
+            const saved = await saveLocalLlamaConfig(nextLlama);
+            if (disposed || request !== ggufScanRequest.current) return;
+            setGgufDirectoryScan(resolved.scan);
+            setSingleGgufModel(null);
+            setConfig(saved);
+            setActiveConfig(saved);
+            flashLlamaFeedback(
+              "success",
+              llamaCopy.rescanned(resolved.scan.models.length),
+            );
+          }
+        })
+        .catch((error) => {
+          if (!disposed && request === ggufScanRequest.current) {
+            flashLlamaFeedback("error", String(error), true);
+          }
+        })
+        .finally(() => {
+          if (!disposed && request === ggufScanRequest.current) {
+            setGgufScanning(false);
+          }
+        });
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, [
+    flashLlamaFeedback,
+    onLlamaRuntimeStatus,
+    onSettingsDragState,
+    onSettingsPathDropped,
+    readOnly,
+    resolveDroppedLocalPath,
+    saveLocalLlamaConfig,
+  ]);
 
   const refreshApiKeyStatus = useCallback(async (baseUrl: string) => {
     const request = ++apiKeyStatusRequest.current;
@@ -258,6 +553,13 @@ export function Settings({
     }
   }, []);
 
+  const language = normalizeUiLanguage(config.language);
+  const copy = uiCopy(language).settings;
+
+  useEffect(() => {
+    document.documentElement.lang = language;
+  }, [language]);
+
   const setBackend = async (backend: ModelBackend) => {
     if (
       !loaded ||
@@ -278,7 +580,7 @@ export function Settings({
     );
 
     setModelSwitching(true);
-    setStatus({ kind: "working", message: "正在切换模型来源…" });
+    setStatus({ kind: "working", message: copy.switchingSource });
     try {
       const next = await activateModelBackend(backend);
       setActiveConfig(next);
@@ -286,8 +588,10 @@ export function Settings({
         ...current,
         backend: next.backend,
         mode: next.mode,
+        language: normalizeUiLanguage(next.language ?? current.language),
         reasoningEnabled: next.reasoningEnabled,
         local: next.local,
+        localLlama: next.localLlama ?? current.localLlama,
         api: next.api,
         localModels: next.localModels,
         apiModels: next.apiModels,
@@ -299,10 +603,7 @@ export function Settings({
       setTestedDraft(null);
       setConnectionStatus({ kind: "idle", message: "" });
       setSaveConfirmed(false);
-      const sourceName = backend === "local" ? "本地模型" : "API";
-      const message = discardingUnsavedChanges
-        ? `已切换至${sourceName}，未保存的修改未应用`
-        : `已切换至${sourceName}`;
+      const message = copy.switchedSource(backend, discardingUnsavedChanges);
       setStatus({ kind: "success", message });
       if (statusFeedbackTimer.current !== null) {
         window.clearTimeout(statusFeedbackTimer.current);
@@ -363,6 +664,38 @@ export function Settings({
       setStatus({ kind: "idle", message: "" });
     } catch (error) {
       setConfig((current) => applyTranslationPreferences(current, previous));
+      setStatus({ kind: "error", message: String(error) });
+    } finally {
+      translationSaveInFlight.current = false;
+      setTranslationSaving(false);
+    }
+  };
+
+  const toggleLanguage = async () => {
+    if (
+      readOnly ||
+      !loaded ||
+      translationSaveInFlight.current ||
+      modelSaving ||
+      modelSwitching
+    ) {
+      return;
+    }
+    const previous = language;
+    const next = nextUiLanguage(previous);
+    translationSaveInFlight.current = true;
+    setTranslationSaving(true);
+    setConfig((current) => ({ ...current, language: next }));
+    setStatus({ kind: "idle", message: "" });
+    try {
+      const saved = await setUiLanguage(next);
+      setActiveConfig(saved);
+      setConfig((current) => ({
+        ...current,
+        language: normalizeUiLanguage(saved.language ?? next),
+      }));
+    } catch (error) {
+      setConfig((current) => ({ ...current, language: previous }));
       setStatus({ kind: "error", message: String(error) });
     } finally {
       translationSaveInFlight.current = false;
@@ -458,9 +791,8 @@ export function Settings({
     const isApiProvider = apiProviderPresets.some(
       (candidate) => candidate.id === preset,
     );
-    const message = `已在默认浏览器打开 ${provider.label}${
-      isApiProvider ? " API 平台" : " 配置文档"
-    }`;
+    const displayName = presetDisplayLabel(provider.id, provider.label, language);
+    const message = copy.openedPortal(displayName, isApiProvider);
     try {
       await openProviderApiPortal(preset);
       setStatus({ kind: "success", message });
@@ -483,12 +815,209 @@ export function Settings({
   const buildInput = (): SaveModelConfigInput => ({
     backend: config.backend,
     mode: config.mode,
+    language,
     reasoningEnabled: config.reasoningEnabled,
     local: config.local,
+    localLlama: config.localLlama ?? defaultLocalLlamaConfig(),
     api: config.api,
     timeoutSeconds: config.timeoutSeconds,
     apiKey: apiKey.trim() || null,
   });
+
+  const currentLlama = config.localLlama ?? defaultLocalLlamaConfig();
+
+  const persistLocalLlama = useCallback(
+    async (nextLlama: LocalLlamaConfig, successMessage?: string) => {
+      invalidateConnectionTest();
+      setConfig((current) => ({ ...current, localLlama: nextLlama }));
+      try {
+        const saved = await saveLocalLlamaConfig(nextLlama);
+        setConfig(saved);
+        setActiveConfig(saved);
+        flashLlamaFeedback("success", successMessage ?? copy.llama.autoSaved);
+        return saved;
+      } catch (error) {
+        flashLlamaFeedback("error", String(error), true);
+        return null;
+      }
+    },
+    [
+      copy.llama.autoSaved,
+      flashLlamaFeedback,
+      invalidateConnectionTest,
+      saveLocalLlamaConfig,
+    ],
+  );
+
+  const handlePickLlamaServer = async () => {
+    try {
+      const picked = await pickLlamaServerFile();
+      if (!picked) return;
+      const nextLlama: LocalLlamaConfig = {
+        ...currentLlama,
+        serverPath: picked,
+      };
+      const server = await detectLocalLlamaServer(picked);
+      setLlamaServer(server);
+      await persistLocalLlama(nextLlama);
+    } catch (error) {
+      flashLlamaFeedback("error", String(error), true);
+    }
+  };
+
+  const handlePickModelFile = async () => {
+    try {
+      const picked = await pickGgufModelFile();
+      if (!picked) return;
+      const request = ++ggufScanRequest.current;
+      setGgufScanning(false);
+      const info = await inspectLocalGgufFile(picked);
+      if (request !== ggufScanRequest.current) return;
+      const nextLlama: LocalLlamaConfig = {
+        ...currentLlama,
+        sourceKind: "file",
+        sourcePath: info.path,
+        selectedModelPath: info.path,
+      };
+      setSingleGgufModel(info);
+      setGgufDirectoryScan(null);
+      await persistLocalLlama(nextLlama);
+    } catch (error) {
+      flashLlamaFeedback("error", String(error), true);
+    }
+  };
+
+  const handlePickModelDirectory = async () => {
+    const previousLlama = currentLlama;
+    const previousScan = ggufDirectoryScan;
+    const previousSingle = singleGgufModel;
+    try {
+      const picked = await pickGgufModelDirectory();
+      if (!picked) return;
+      const request = ++ggufScanRequest.current;
+      // Switch UI into scanning directory state immediately so there is zero freeze feel.
+      setGgufScanning(true);
+      setSingleGgufModel(null);
+      setGgufDirectoryScan({
+        directory: picked,
+        models: [],
+        ignoredAuxiliary: [],
+      });
+      setConfig((current) => ({
+        ...current,
+        localLlama: {
+          ...(current.localLlama ?? defaultLocalLlamaConfig()),
+          sourceKind: "directory",
+          sourcePath: picked,
+        },
+      }));
+      const scan = await scanLocalGgufDirectory(picked);
+      if (request !== ggufScanRequest.current) return;
+      setGgufDirectoryScan(scan);
+      const existing = scan.models.find(
+        (m) =>
+          normalizeLocalPathKey(m.path) ===
+          normalizeLocalPathKey(previousLlama.selectedModelPath),
+      );
+      const chosen = existing ?? scan.models[0] ?? null;
+      const nextLlama: LocalLlamaConfig = {
+        ...previousLlama,
+        sourceKind: "directory",
+        sourcePath: scan.directory,
+        selectedModelPath: chosen?.path ?? "",
+      };
+      await persistLocalLlama(
+        nextLlama,
+        copy.llama.rescanned(scan.models.length),
+      );
+    } catch (error) {
+      setConfig((current) => ({ ...current, localLlama: previousLlama }));
+      setGgufDirectoryScan(previousScan);
+      setSingleGgufModel(previousSingle);
+      flashLlamaFeedback("error", String(error), true);
+    } finally {
+      setGgufScanning(false);
+    }
+  };
+
+  const handleRescanDirectory = async () => {
+    if (!currentLlama.sourcePath.trim() || ggufScanning) return;
+    const request = ++ggufScanRequest.current;
+    setGgufScanning(true);
+    try {
+      const scan = await scanLocalGgufDirectory(currentLlama.sourcePath);
+      if (request !== ggufScanRequest.current) return;
+      setGgufDirectoryScan(scan);
+      const stillExists = scan.models.some(
+        (m) =>
+          normalizeLocalPathKey(m.path) ===
+          normalizeLocalPathKey(currentLlama.selectedModelPath),
+      );
+      if (!stillExists && scan.models.length > 0) {
+        await persistLocalLlama(
+          { ...currentLlama, selectedModelPath: scan.models[0].path },
+          copy.llama.rescanned(scan.models.length),
+        );
+      } else {
+        flashLlamaFeedback("success", copy.llama.rescanned(scan.models.length));
+      }
+    } catch (error) {
+      if (request === ggufScanRequest.current) {
+        flashLlamaFeedback("error", String(error), true);
+      }
+    } finally {
+      if (request === ggufScanRequest.current) {
+        setGgufScanning(false);
+      }
+    }
+  };
+
+  const handleSelectScannedModel = (model: GgufModelInfo) => {
+    if (
+      normalizeLocalPathKey(model.path) ===
+      normalizeLocalPathKey(currentLlama.selectedModelPath)
+    ) {
+      return;
+    }
+    void persistLocalLlama({
+      ...currentLlama,
+      sourceKind: "directory",
+      selectedModelPath: model.path,
+    });
+  };
+
+  const handleUpdateLlama = (patch: Partial<LocalLlamaConfig>) => {
+    void persistLocalLlama({ ...currentLlama, ...patch });
+  };
+
+  const handleStartLocalLlama = async () => {
+    invalidateConnectionTest();
+    setLlamaFeedback({ kind: "idle", message: "" });
+    try {
+      const snapshot = await startLocalLlama();
+      setLlamaRuntime(snapshot);
+      flashLlamaFeedback("success", copy.llama.startedFeedback(snapshot.port));
+    } catch (error) {
+      try {
+        const snapshot = await getLlamaRuntimeStatus();
+        setLlamaRuntime(snapshot);
+      } catch {
+        // Keep inline feedback fallback if snapshot refresh fails.
+      }
+      flashLlamaFeedback("error", String(error), true);
+    }
+  };
+
+  const handleStopLocalLlama = async () => {
+    invalidateConnectionTest();
+    try {
+      const snapshot = await stopLocalLlama();
+      setLlamaRuntime(snapshot);
+      flashLlamaFeedback("idle", copy.llama.stoppedFeedback);
+    } catch (error) {
+      flashLlamaFeedback("error", String(error), true);
+    }
+  };
 
   const showSaveConfirmation = () => {
     if (saveFeedbackTimer.current !== null) {
@@ -567,7 +1096,7 @@ export function Settings({
       isEditingActiveConfiguration(config, activeConfig) &&
       !(config.backend === "api" && apiKey.trim());
     setStatus({ kind: "idle", message: "" });
-    setConnectionStatus({ kind: "working", message: "正在连接…" });
+    setConnectionStatus({ kind: "working", message: copy.connecting });
     if (testingActive) {
       setActiveHealth("working");
     }
@@ -581,7 +1110,7 @@ export function Settings({
       }
       setConnectionStatus({
         kind: health,
-        message: connectionFeedbackMessage(result),
+        message: connectionFeedbackMessage(result, language),
       });
     } catch (error) {
       if (!currentRequest()) return;
@@ -589,7 +1118,10 @@ export function Settings({
       if (testingActive && activeSignature === connectionContext.current.activeSignature) {
         setActiveHealth("error");
       }
-      setConnectionStatus({ kind: "error", message: connectionErrorMessage(error) });
+      setConnectionStatus({
+        kind: "error",
+        message: connectionErrorMessage(error, language),
+      });
     } finally {
       if (request === connectionTestRequest.current) {
         connectionTestInFlight.current = false;
@@ -621,7 +1153,7 @@ export function Settings({
       setConnectionStatus({ kind: "idle", message: "" });
       setApiKey("");
       setEditingApiKey(false);
-      setStatus({ kind: "success", message: "已移除当前服务的 API Key" });
+      setStatus({ kind: "success", message: copy.clearedApiKey });
     } catch (error) {
       setStatus({ kind: "error", message: String(error) });
     }
@@ -669,20 +1201,112 @@ export function Settings({
   };
 
   const providerPreset = providerPresetForConfig(config);
-  const apiKeyLabel = apiKeyLabelForPreset(providerPreset);
-  const activeSummary = activeConfig
-    ? activeModelSummary(activeConfig)
-    : "模型配置加载中";
+  const apiKeyLabel = apiKeyLabelForPreset(providerPreset, language);
+  const scannedModels = ggufDirectoryScan?.models ?? [];
+  const selectedLocalName = localModelDisplayName(
+    currentLlama,
+    singleGgufModel,
+    scannedModels,
+  );
+  const llamaPending = isLlamaPendingRestart(
+    llamaRuntime,
+    llamaServer,
+    currentLlama,
+  );
+  const llamaModelSwitched = isLlamaModelChanged(llamaRuntime, currentLlama);
+
+  const resolvedHeaderHealth: ConnectionHealth =
+    config.backend === "local"
+      ? llamaRuntime.phase === "starting" || llamaPending
+        ? "working"
+        : llamaRuntime.phase === "running"
+          ? "success"
+          : llamaRuntime.phase === "error"
+            ? "error"
+            : activeHealth
+      : activeHealth;
+
+  const activeSummary = !activeConfig
+    ? copy.modelLoading
+    : config.backend === "local"
+      ? !currentLlama.selectedModelPath.trim()
+        ? copy.llama.statusUnconfigured
+        : llamaRuntime.phase === "starting"
+          ? copy.llama.statusStarting(
+              llamaRuntime.activeModelName ?? selectedLocalName,
+            )
+          : llamaRuntime.phase === "error"
+            ? copy.llama.statusError
+            : llamaPending && llamaModelSwitched && llamaRuntime.activeModelName
+              ? copy.llama.statusPending(
+                  llamaRuntime.activeModelName,
+                  selectedLocalName,
+                )
+              : llamaRuntime.phase === "running"
+                ? copy.llama.statusRunning(
+                    llamaRuntime.activeModelName ?? selectedLocalName,
+                    llamaRuntime.accelerator || llamaServer?.accelerator || "",
+                    llamaRuntime.port,
+                  )
+                : copy.llama.statusStopped(selectedLocalName)
+      : activeModelSummary(activeConfig, language);
   const providerDirty = hasUnsavedProviderChanges(
     config,
     activeConfig,
     apiKey,
   );
+  const effectiveReasoningConfig = activeConfig
+    ? {
+        ...activeConfig,
+        mode: config.mode,
+        reasoningEnabled: config.reasoningEnabled,
+      }
+    : config;
+  const effectiveSelectedGgufPath =
+    effectiveReasoningConfig.backend === "local"
+      ? (effectiveReasoningConfig.localLlama?.selectedModelPath?.trim() ?? "")
+      : "";
+
+  useEffect(() => {
+    if (!effectiveSelectedGgufPath) {
+      ggufProfileRequest.current += 1;
+      setSelectedGgufProfile(null);
+      return;
+    }
+    if (
+      singleGgufModel &&
+      normalizeLocalPathKey(singleGgufModel.path) ===
+        normalizeLocalPathKey(effectiveSelectedGgufPath) &&
+      singleGgufModel.reasoningProfile !== undefined
+    ) {
+      ggufProfileRequest.current += 1;
+      setSelectedGgufProfile(singleGgufModel.reasoningProfile ?? null);
+      return;
+    }
+    const request = ++ggufProfileRequest.current;
+    void inspectLocalGgufFile(effectiveSelectedGgufPath)
+      .then((info) => {
+        if (request === ggufProfileRequest.current) {
+          setSelectedGgufProfile(info.reasoningProfile ?? null);
+        }
+      })
+      .catch(() => {
+        if (request === ggufProfileRequest.current) {
+          setSelectedGgufProfile(null);
+        }
+      });
+  }, [effectiveSelectedGgufPath, inspectLocalGgufFile, singleGgufModel]);
+
   const reasoningDescription = reasoningDescriptionForConfig(
-    activeConfig
-      ? { ...activeConfig, reasoningEnabled: config.reasoningEnabled }
-      : config,
+    effectiveReasoningConfig,
+    language,
+    selectedGgufProfile,
   );
+
+  const selectSection = useCallback((nextSection: SettingsSection) => {
+    userSelectedSection.current = true;
+    setSection(nextSection);
+  }, []);
 
   return (
     <SettingsView
@@ -690,9 +1314,11 @@ export function Settings({
       readOnly={readOnly}
       notice={notice}
       translationExtras={translationExtras}
+      language={language}
       section={section}
       config={config}
-      activeHealth={activeHealth}
+      activePreset={providerPreset}
+      activeHealth={resolvedHeaderHealth}
       activeSummary={activeSummary}
       reasoningDescription={reasoningDescription}
       loaded={loaded}
@@ -706,7 +1332,7 @@ export function Settings({
       editingApiKey={editingApiKey}
       connectionStatus={connectionStatus}
       status={status}
-      onSelectSection={setSection}
+      onSelectSection={selectSection}
       onWindowMouseDown={startWindowDragging}
       onMinimize={minimize}
       onClose={close}
@@ -718,6 +1344,7 @@ export function Settings({
           reasoningEnabled: !config.reasoningEnabled,
         })
       }
+      onToggleLanguage={() => void toggleLanguage()}
       onSelectBackend={(backend) => void setBackend(backend)}
       onSelectProviderPreset={setProviderPreset}
       onOpenProviderPortal={(preset) => void openProviderPortal(preset)}
@@ -729,6 +1356,25 @@ export function Settings({
       onSetTimeoutSeconds={setTimeoutSeconds}
       onTestConnection={() => void handleTest()}
       onClearApiKey={() => void clearApiKey()}
+      nativeLocal={{
+        busy: modelSaving || modelSwitching || translationSaving,
+        llama: currentLlama,
+        serverInfo: llamaServer,
+        singleModel: singleGgufModel,
+        directoryScan: ggufDirectoryScan,
+        scanning: ggufScanning,
+        dragOver: llamaDragOver,
+        runtime: llamaRuntime,
+        feedback: llamaFeedback,
+        onPickServer: () => void handlePickLlamaServer(),
+        onPickModelFile: () => void handlePickModelFile(),
+        onPickModelDirectory: () => void handlePickModelDirectory(),
+        onSelectScannedModel: handleSelectScannedModel,
+        onRescanDirectory: () => void handleRescanDirectory(),
+        onUpdateLlama: handleUpdateLlama,
+        onStartModel: () => void handleStartLocalLlama(),
+        onStopModel: () => void handleStopLocalLlama(),
+      }}
     />
   );
 }

@@ -10,9 +10,16 @@ import {
   applyTranslationPreferences,
   connectionFeedbackMessage,
   connectionErrorMessage,
+  defaultLlamaRuntimeSnapshot,
+  defaultLocalLlamaConfig,
   draftSignature,
+  formatFileSize,
   hasUnsavedProviderChanges,
   isEditingActiveConfiguration,
+  isLlamaModelChanged,
+  isLlamaPendingRestart,
+  localLlamaLaunchSignature,
+  localModelDisplayName,
   localProviderPresets,
   providerPresetForConfig,
   reasoningDescriptionForConfig,
@@ -271,6 +278,22 @@ describe("settings state", () => {
     expect(connectionErrorMessage(new Error(detail))).toBe(`连接失败 · ${detail}`);
     expect(connectionErrorMessage({message:"服务拒绝访问",code:"virtual_denied"}))
       .toContain('"message":"服务拒绝访问","code":"virtual_denied"');
+    expect(
+      connectionFeedbackMessage(
+        {
+          success: true,
+          message: "Connected, model responded",
+          elapsedMs: 128,
+        },
+        "en",
+      ),
+    ).toBe("Connected · 128 ms");
+    expect(connectionErrorMessage("HTTP 401", "en")).toBe(
+      "Failed · Authentication failed — check your API key (HTTP 401)",
+    );
+    expect(reasoningDescriptionForConfig(activeApi, "en")).toBe(
+      "Thinking disabled for faster responses",
+    );
   });
 
   it("explains bare HTTP and network codes while retaining the original code", () => {
@@ -335,5 +358,194 @@ describe("settings state", () => {
     expect(reasoningDescriptionForConfig(unknownLocal)).toBe(
       "将尝试关闭思考，不兼容时保持模型默认行为",
     );
+  });
+
+  it("describes probed GGUF reasoning capabilities across Daily and Study modes", () => {
+    const localDaily = {
+      ...activeApi,
+      backend: "local" as const,
+      mode: "conversational" as const,
+      reasoningEnabled: false,
+      localLlama: {
+        ...defaultLocalLlamaConfig(),
+        sourceKind: "file" as const,
+        selectedModelPath: "D:\\Models\\test.gguf",
+      },
+    };
+    const localStudy = {
+      ...localDaily,
+      mode: "academic" as const,
+    };
+
+    // Can disable + effort levels (Qwen 4):
+    // OFF disables in both modes; Daily ON -> low; Study ON -> high.
+    const qwen4Profile = {
+      supportsEnableThinking: true,
+      canDisable: true,
+      disableEffort: "off",
+      supportsReasoningEffort: true,
+      effortLevels: ["low", "high", "xhigh"],
+      isFixedReasoning: false,
+    };
+    expect(reasoningDescriptionForConfig(localDaily, "zh-CN", qwen4Profile)).toBe(
+      "当前模型已关闭思考，将优先快速响应",
+    );
+    expect(reasoningDescriptionForConfig(localStudy, "zh-CN", qwen4Profile)).toBe(
+      "当前模型已关闭思考，将优先快速响应",
+    );
+    expect(
+      reasoningDescriptionForConfig(
+        { ...localDaily, reasoningEnabled: true },
+        "zh-CN",
+        qwen4Profile,
+      ),
+    ).toBe("当前模型已开启轻度思考（low）");
+    expect(
+      reasoningDescriptionForConfig(
+        { ...localStudy, reasoningEnabled: true },
+        "zh-CN",
+        qwen4Profile,
+      ),
+    ).toBe("学习模式已开启高档思考（high）");
+    expect(
+      reasoningDescriptionForConfig(
+        { ...localStudy, reasoningEnabled: true },
+        "en",
+        qwen4Profile,
+      ),
+    ).toBe("Study mode: high thinking enabled (high)");
+
+    // Cannot disable + has medium (Muse Glimmer):
+    // OFF -> low in both modes; Daily ON -> medium; Study ON -> high.
+    const museProfile = {
+      supportsEnableThinking: false,
+      canDisable: false,
+      disableEffort: null,
+      supportsReasoningEffort: true,
+      effortLevels: ["low", "medium", "high", "xhigh"],
+      isFixedReasoning: false,
+    };
+    expect(reasoningDescriptionForConfig(localDaily, "zh-CN", museProfile)).toBe(
+      "该模型不能完全关闭，已降至最低档（low）",
+    );
+    expect(reasoningDescriptionForConfig(localStudy, "zh-CN", museProfile)).toBe(
+      "该模型不能完全关闭，已降至最低档（low）",
+    );
+    expect(
+      reasoningDescriptionForConfig(
+        { ...localDaily, reasoningEnabled: true },
+        "zh-CN",
+        museProfile,
+      ),
+    ).toBe("当前模型已开启中档思考（medium）");
+    expect(
+      reasoningDescriptionForConfig(
+        { ...localDaily, reasoningEnabled: true },
+        "en",
+        museProfile,
+      ),
+    ).toBe("Medium thinking enabled (medium)");
+    expect(
+      reasoningDescriptionForConfig(
+        { ...localStudy, reasoningEnabled: true },
+        "zh-CN",
+        museProfile,
+      ),
+    ).toBe("学习模式已开启高档思考（high）");
+
+    // Cannot disable + NO medium (low/high/xhigh only): OFF -> low, Daily/Study ON -> high.
+    const lowHighOnlyProfile = {
+      supportsEnableThinking: false,
+      canDisable: false,
+      disableEffort: null,
+      supportsReasoningEffort: true,
+      effortLevels: ["low", "high", "xhigh"],
+      isFixedReasoning: false,
+    };
+    expect(
+      reasoningDescriptionForConfig(localDaily, "zh-CN", lowHighOnlyProfile),
+    ).toBe("该模型不能完全关闭，已降至最低档（low）");
+    expect(
+      reasoningDescriptionForConfig(
+        { ...localDaily, reasoningEnabled: true },
+        "zh-CN",
+        lowHighOnlyProfile,
+      ),
+    ).toBe("该模型不支持中档，已开启高档思考（high）");
+    expect(
+      reasoningDescriptionForConfig(
+        { ...localStudy, reasoningEnabled: true },
+        "zh-CN",
+        lowHighOnlyProfile,
+      ),
+    ).toBe("学习模式已开启高档思考（high）");
+
+    // Boolean-only model (Gemma 4 / Nemotron): Study ON stays generic boolean enable.
+    const gemmaProfile = {
+      supportsEnableThinking: true,
+      canDisable: true,
+      disableEffort: null,
+      supportsReasoningEffort: false,
+      effortLevels: [],
+      isFixedReasoning: false,
+    };
+    expect(
+      reasoningDescriptionForConfig(
+        { ...localStudy, reasoningEnabled: true },
+        "zh-CN",
+        gemmaProfile,
+      ),
+    ).toBe("当前模型支持按开关启用思考");
+  });
+
+  it("uses native local llama.cpp defaults (all GPU, 4K context, no idle unload) and tracks pending restart", () => {
+    const defaults = defaultLocalLlamaConfig();
+    expect(defaults.gpuLayers).toBe(-1);
+    expect(defaults.ctxSize).toBe(4096);
+    expect(defaults.idleUnloadMinutes).toBe(0);
+    expect(defaults.sourceKind).toBe("none");
+
+    const server = {
+      found: true,
+      path: "C:\\Tools\\llama-server.exe",
+      accelerator: "CUDA",
+      source: "detected",
+    };
+    const runningLlama = {
+      ...defaults,
+      sourceKind: "directory" as const,
+      sourcePath: "D:\\Models",
+      selectedModelPath: "D:\\Models\\Qwen3-8B-Q4_K_M.gguf",
+    };
+    const sig = localLlamaLaunchSignature(server, runningLlama);
+    expect(sig).toBeTruthy();
+
+    const runtime = {
+      ...defaultLlamaRuntimeSnapshot(),
+      phase: "running" as const,
+      port: 54128,
+      activeModelPath: "D:\\Models\\Qwen3-8B-Q4_K_M.gguf",
+      activeModelName: "Qwen3-8B",
+      activeLaunchSignature: sig,
+      accelerator: "CUDA",
+    };
+
+    expect(isLlamaPendingRestart(runtime, server, runningLlama)).toBe(false);
+    expect(isLlamaModelChanged(runtime, runningLlama)).toBe(false);
+
+    const switchedModel = {
+      ...runningLlama,
+      selectedModelPath: "D:\\Models\\Gemma-3-4B-IT-Q8_0.gguf",
+    };
+    expect(isLlamaPendingRestart(runtime, server, switchedModel)).toBe(true);
+    expect(isLlamaModelChanged(runtime, switchedModel)).toBe(true);
+
+    const changedCtx = { ...runningLlama, ctxSize: 8192 };
+    expect(isLlamaPendingRestart(runtime, server, changedCtx)).toBe(true);
+    expect(isLlamaModelChanged(runtime, changedCtx)).toBe(false);
+
+    expect(formatFileSize(5 * 1024 * 1024 * 1024)).toBe("5.0 GB");
+    expect(formatFileSize(512 * 1024 * 1024)).toBe("512 MB");
+    expect(localModelDisplayName(runningLlama, null, [])).toBe("Qwen3-8B-Q4_K_M");
   });
 });

@@ -10,7 +10,7 @@ use std::{
 };
 use translay_core::{
     credentials::{Credentials, api_key_target},
-    model_config::{ModelBackend, ModelConfig, ModelConfigStore, SaveModelConfig},
+    model_config::{ModelBackend, ModelConfig, ModelConfigStore, SaveModelConfig, UiLanguage},
     settings,
     translation::TranslationMode,
 };
@@ -70,8 +70,10 @@ fn input(config: ModelConfig) -> SaveModelConfig {
     SaveModelConfig {
         backend: config.backend,
         mode: config.mode,
+        language: config.language,
         reasoning_enabled: config.reasoning_enabled,
         local: config.local,
+        local_llama: Some(config.local_llama),
         api: config.api,
         timeout_seconds: config.timeout_seconds,
         api_key: None,
@@ -181,8 +183,46 @@ fn menu_mode_can_be_saved_before_model_setup_and_failed_save_keeps_state() {
     let store = fixture.store();
     store.set_mode(TranslationMode::Academic).unwrap();
     assert_eq!(fixture.store().get().mode, TranslationMode::Academic);
+    store.set_language(UiLanguage::En).unwrap();
+    assert_eq!(fixture.store().get().language, UiLanguage::En);
     fs::remove_file(fixture.path()).unwrap();
     fs::create_dir(fixture.path()).unwrap();
     assert!(store.set_mode(TranslationMode::Conversational).is_err());
     assert_eq!(store.get().mode, TranslationMode::Academic);
+    assert!(store.set_language(UiLanguage::ZhCn).is_err());
+    assert_eq!(store.get().language, UiLanguage::En);
+}
+
+#[test]
+fn native_llama_defaults_and_autosave_persist_cleanly() {
+    use translay_core::model_config::{LocalLlamaConfig, LocalModelSourceKind};
+
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let initial = store.get();
+    assert_eq!(initial.local_llama.gpu_layers, -1);
+    assert_eq!(initial.local_llama.ctx_size, 4096);
+    assert_eq!(initial.local_llama.idle_unload_minutes, 0);
+    assert_eq!(initial.local_llama.source_kind, LocalModelSourceKind::None);
+
+    let updated = store
+        .save_local_llama(LocalLlamaConfig {
+            server_path: "  C:\\Tools\\llama-server.exe  ".into(),
+            source_kind: LocalModelSourceKind::Directory,
+            source_path: "D:\\Models".into(),
+            selected_model_path: "D:\\Models\\Qwen3-8B-Q4_K_M.gguf".into(),
+            gpu_layers: -1,
+            ctx_size: 8192,
+            idle_unload_minutes: 0,
+            extra_args: "--flash-attn on".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        updated.local_llama.server_path,
+        "C:\\Tools\\llama-server.exe"
+    );
+    assert!(updated.has_native_llama_model());
+
+    let reloaded = fixture.store().get();
+    assert_eq!(reloaded.local_llama, updated.local_llama);
 }

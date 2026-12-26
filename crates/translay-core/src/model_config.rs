@@ -7,9 +7,31 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::translation::TranslationMode;
+use crate::{gguf::GgufReasoningProfile, translation::TranslationMode};
 
 pub const MODEL_CONFIG_FILENAME: &str = "model-config.json";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub enum UiLanguage {
+    #[default]
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "en")]
+    En,
+}
+
+impl UiLanguage {
+    pub fn is_english(self) -> bool {
+        matches!(self, Self::En)
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::ZhCn => Self::En,
+            Self::En => Self::ZhCn,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -26,22 +48,90 @@ pub struct EndpointConfig {
     pub model: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LocalModelSourceKind {
+    #[default]
+    None,
+    File,
+    Directory,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalLlamaConfig {
+    /// Empty means auto-detect `llama-server.exe` from PATH or standard folders.
+    #[serde(default)]
+    pub server_path: String,
+    #[serde(default)]
+    pub source_kind: LocalModelSourceKind,
+    /// Single `.gguf` path in `File` mode, or directory path in `Directory` mode.
+    #[serde(default)]
+    pub source_path: String,
+    /// Active `.gguf` launch target (equals `source_path` in `File` mode, or selected model in `Directory` mode).
+    #[serde(default)]
+    pub selected_model_path: String,
+    /// `-1` = offload all layers to GPU (default), `0` = CPU only, `>0` = explicit layer count.
+    #[serde(default = "default_llama_gpu_layers")]
+    pub gpu_layers: i32,
+    /// Context length in tokens (`4096` default).
+    #[serde(default = "default_llama_ctx_size")]
+    pub ctx_size: u32,
+    /// `0` = keep model loaded until stopped/exited (default); `>0` = idle minutes before unloading.
+    #[serde(default)]
+    pub idle_unload_minutes: u32,
+    /// Optional additional CLI arguments forwarded to `llama-server`.
+    #[serde(default)]
+    pub extra_args: String,
+}
+
+impl Default for LocalLlamaConfig {
+    fn default() -> Self {
+        Self {
+            server_path: String::new(),
+            source_kind: LocalModelSourceKind::None,
+            source_path: String::new(),
+            selected_model_path: String::new(),
+            gpu_layers: default_llama_gpu_layers(),
+            ctx_size: default_llama_ctx_size(),
+            idle_unload_minutes: 0,
+            extra_args: String::new(),
+        }
+    }
+}
+
+fn default_llama_gpu_layers() -> i32 {
+    -1
+}
+
+fn default_llama_ctx_size() -> u32 {
+    4096
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelConfig {
     pub backend: ModelBackend,
     pub mode: TranslationMode,
+    #[serde(default)]
+    pub language: UiLanguage,
     #[serde(default = "selection_icon_enabled_by_default")]
     pub selection_icon_enabled: bool,
     #[serde(default)]
     pub reasoning_enabled: bool,
     pub local: EndpointConfig,
+    #[serde(default)]
+    pub local_llama: LocalLlamaConfig,
     pub api: EndpointConfig,
     #[serde(default)]
     pub local_models: BTreeMap<String, String>,
     #[serde(default)]
     pub api_models: BTreeMap<String, String>,
     pub timeout_seconds: u64,
+    /// Runtime-probed chat-template reasoning profile for the active native GGUF model.
+    /// Never serialized to disk; attached when resolving the local llama-server target.
+    #[serde(skip)]
+    pub local_reasoning_profile: Option<GgufReasoningProfile>,
 }
 
 impl Default for ModelConfig {
@@ -49,12 +139,14 @@ impl Default for ModelConfig {
         Self {
             backend: ModelBackend::Local,
             mode: TranslationMode::Conversational,
+            language: UiLanguage::ZhCn,
             selection_icon_enabled: true,
             reasoning_enabled: false,
             local: EndpointConfig {
                 base_url: "http://127.0.0.1:11434/v1".to_owned(),
                 model: String::new(),
             },
+            local_llama: LocalLlamaConfig::default(),
             api: EndpointConfig {
                 base_url: "https://api.openai.com/v1".to_owned(),
                 model: String::new(),
@@ -62,7 +154,14 @@ impl Default for ModelConfig {
             local_models: BTreeMap::new(),
             api_models: BTreeMap::new(),
             timeout_seconds: 60,
+            local_reasoning_profile: None,
         }
+    }
+}
+
+impl ModelConfig {
+    pub fn has_native_llama_model(&self) -> bool {
+        !self.local_llama.selected_model_path.trim().is_empty()
     }
 }
 
@@ -71,8 +170,12 @@ impl Default for ModelConfig {
 pub struct SaveModelConfig {
     pub backend: ModelBackend,
     pub mode: TranslationMode,
+    #[serde(default)]
+    pub language: UiLanguage,
     pub reasoning_enabled: bool,
     pub local: EndpointConfig,
+    #[serde(default)]
+    pub local_llama: Option<LocalLlamaConfig>,
     pub api: EndpointConfig,
     pub timeout_seconds: u64,
     pub api_key: Option<String>,
@@ -182,6 +285,44 @@ impl ModelConfigStore {
         Ok(())
     }
 
+    /// UI language switches are allowed before a model has been configured.
+    pub fn set_language(&self, language: UiLanguage) -> Result<(), String> {
+        let mut current = self
+            .inner
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        if current.language == language {
+            return Ok(());
+        }
+        let mut next = current.clone();
+        next.language = language;
+        validate_config_without_active_model(&next)?;
+        self.write_config(&next)?;
+        *current = next;
+        Ok(())
+    }
+
+    /// Auto-saves native local `llama.cpp` settings immediately on edit.
+    pub fn save_local_llama(
+        &self,
+        mut local_llama: LocalLlamaConfig,
+    ) -> Result<ModelConfig, String> {
+        local_llama.server_path = local_llama.server_path.trim().to_owned();
+        local_llama.source_path = local_llama.source_path.trim().to_owned();
+        local_llama.selected_model_path = local_llama.selected_model_path.trim().to_owned();
+        local_llama.extra_args = local_llama.extra_args.trim().to_owned();
+        let mut current = self
+            .inner
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        validate_local_llama_config(&local_llama, current.language)?;
+        let mut next = current.clone();
+        next.local_llama = local_llama;
+        self.write_config(&next)?;
+        *current = next.clone();
+        Ok(next)
+    }
+
     fn persist(&self, mut config: ModelConfig) -> Result<(), String> {
         let mut current = self
             .inner
@@ -258,39 +399,114 @@ fn api_provider_id(base_url: &str) -> Option<&'static str> {
     }
 }
 
+pub fn validate_local_llama_config(
+    llama: &LocalLlamaConfig,
+    language: UiLanguage,
+) -> Result<(), String> {
+    if llama.gpu_layers < -1 {
+        return Err(if language.is_english() {
+            "GPU layers must be -1 (all GPU), 0 (CPU only), or a positive number.".to_owned()
+        } else {
+            "GPU 卸载层数必须为 -1（全部 GPU）、0（仅 CPU）或正整数".to_owned()
+        });
+    }
+    if !(512..=131_072).contains(&llama.ctx_size) {
+        return Err(if language.is_english() {
+            "Context size must be between 512 and 131072 tokens.".to_owned()
+        } else {
+            "上下文长度必须在 512 到 131072 之间".to_owned()
+        });
+    }
+    if llama.idle_unload_minutes > 1440 {
+        return Err(if language.is_english() {
+            "Idle unload minutes cannot exceed 1440.".to_owned()
+        } else {
+            "空闲自动释放时间不能超过 1440 分钟".to_owned()
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_config(config: &ModelConfig) -> Result<(), String> {
     validate_config_without_active_model(config)?;
-    let endpoint = match config.backend {
-        ModelBackend::Local => &config.local,
-        ModelBackend::Api => &config.api,
-    };
-    if endpoint.model.trim().is_empty() {
-        return Err("请先右键托盘打开“配置”，在模型页面填写模型名称".to_owned());
+    match config.backend {
+        ModelBackend::Local => {
+            if config.local_llama.selected_model_path.trim().is_empty()
+                && config.local.model.trim().is_empty()
+            {
+                return Err(if config.language.is_english() {
+                    "Right-click the tray icon to open Settings and select a local GGUF model first."
+                        .to_owned()
+                } else {
+                    "请先右键托盘打开“配置”，在模型页面选择本地 GGUF 模型".to_owned()
+                });
+            }
+        }
+        ModelBackend::Api => {
+            if config.api.model.trim().is_empty() {
+                return Err(if config.language.is_english() {
+                    "Right-click the tray icon to open Settings and enter a model name first."
+                        .to_owned()
+                } else {
+                    "请先右键托盘打开“配置”，在模型页面填写模型名称".to_owned()
+                });
+            }
+        }
     }
     Ok(())
 }
 
 fn validate_config_without_active_model(config: &ModelConfig) -> Result<(), String> {
     if !(5..=180).contains(&config.timeout_seconds) {
-        return Err("请求超时必须在 5 到 180 秒之间".to_owned());
+        return Err(if language_is_en(config.language) {
+            "Request timeout must be between 5 and 180 seconds.".to_owned()
+        } else {
+            "请求超时必须在 5 到 180 秒之间".to_owned()
+        });
     }
-    validate_endpoint(&config.local, false)?;
-    validate_endpoint(&config.api, true)?;
+    validate_local_llama_config(&config.local_llama, config.language)?;
+    validate_endpoint(&config.local, false, config.language)?;
+    validate_endpoint(&config.api, true, config.language)?;
     Ok(())
 }
 
-fn validate_endpoint(endpoint: &EndpointConfig, require_https: bool) -> Result<(), String> {
-    let url = reqwest::Url::parse(endpoint.base_url.trim())
-        .map_err(|_| "服务地址不是有效 URL".to_owned())?;
+fn language_is_en(language: UiLanguage) -> bool {
+    language.is_english()
+}
+
+fn validate_endpoint(
+    endpoint: &EndpointConfig,
+    require_https: bool,
+    language: UiLanguage,
+) -> Result<(), String> {
+    let url = reqwest::Url::parse(endpoint.base_url.trim()).map_err(|_| {
+        if language.is_english() {
+            "Base URL is not a valid URL.".to_owned()
+        } else {
+            "服务地址不是有效 URL".to_owned()
+        }
+    })?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err("服务地址只支持 http 或 https".to_owned());
+        return Err(if language.is_english() {
+            "Base URL must use http or https.".to_owned()
+        } else {
+            "服务地址只支持 http 或 https".to_owned()
+        });
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err("服务地址中不能包含用户名或密码".to_owned());
+        return Err(if language.is_english() {
+            "Base URL must not contain a username or password.".to_owned()
+        } else {
+            "服务地址中不能包含用户名或密码".to_owned()
+        });
     }
     let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
     if require_https && url.scheme() != "https" && !is_loopback {
-        return Err("API 服务必须使用 HTTPS；仅本机地址可以使用 HTTP".to_owned());
+        return Err(if language.is_english() {
+            "API services must use HTTPS; HTTP is only allowed for loopback addresses.".to_owned()
+        } else {
+            "API 服务必须使用 HTTPS；仅本机地址可以使用 HTTP".to_owned()
+        });
     }
     Ok(())
 }

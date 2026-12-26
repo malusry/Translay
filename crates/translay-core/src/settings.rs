@@ -2,7 +2,7 @@ use crate::{
     credentials::Credentials,
     model_config::{
         ApiKeyStatus, ModelBackend, ModelConfig, ModelConfigStore, ModelConfigView,
-        SaveModelConfig, remember_api_model, remember_local_model, validate_config,
+        SaveModelConfig, UiLanguage, remember_api_model, remember_local_model, validate_config,
     },
     translation::TranslationMode,
 };
@@ -43,6 +43,9 @@ pub fn save_provider_config(
     match provider {
         ModelBackend::Local => {
             next.local = input.local;
+            if let Some(local_llama) = input.local_llama {
+                next.local_llama = local_llama;
+            }
             remember_local_model(&mut next);
         }
         ModelBackend::Api => {
@@ -75,16 +78,23 @@ pub fn save_translation_preferences(
     store.save(next)
 }
 
+pub fn save_ui_language(store: &ModelConfigStore, language: UiLanguage) -> Result<(), String> {
+    store.set_language(language)
+}
+
 pub fn connection_config(input: &SaveModelConfig) -> ModelConfig {
     ModelConfig {
         backend: input.backend,
         mode: input.mode,
+        language: input.language,
         selection_icon_enabled: true,
         reasoning_enabled: input.reasoning_enabled,
         local: input.local.clone(),
+        local_llama: input.local_llama.clone().unwrap_or_default(),
         api: input.api.clone(),
         local_models: Default::default(),
         api_models: Default::default(),
         timeout_seconds: input.timeout_seconds,
+        local_reasoning_profile: None,
     }
 }

@@ -7,6 +7,8 @@ use crate::translation::{LanguageProfile, TranslationMode};
 #[serde(rename_all = "camelCase")]
 pub enum CapturePhase {
     Capturing,
+    LoadingModel,
+    Thinking,
     Translating,
     Translated,
     CaptureFailed,
@@ -15,7 +17,10 @@ pub enum CapturePhase {
 
 impl CapturePhase {
     pub fn is_terminal(self) -> bool {
-        !matches!(self, Self::Capturing | Self::Translating)
+        !matches!(
+            self,
+            Self::Capturing | Self::LoadingModel | Self::Thinking | Self::Translating
+        )
     }
 }
 
@@ -68,6 +73,8 @@ pub struct CapturePayload {
     pub translation_mode: Option<TranslationMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tone_note: Option<String>,
+    #[serde(default)]
+    pub ui_language: crate::model_config::UiLanguage,
 }
 
 #[derive(Clone, Debug)]

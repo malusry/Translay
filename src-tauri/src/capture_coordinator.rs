@@ -13,14 +13,34 @@ use crate::{
     config::UIA_TIMEOUT,
     explanation::ExplanationRequest,
     foreground_context::ForegroundContext,
-    model_config::{ModelBackend, ModelConfigStore},
-    models::{CapturePayload, CapturePhase, CapturedSelection},
+    llama_runtime::LlamaRuntime,
+    model_config::{ModelBackend, ModelConfig, ModelConfigStore},
+    models::{CapturePayload, CapturePhase, CapturedSelection, ScreenRect},
     overlay_manager::{OverlayManager, cursor_anchor},
+    overlay_policy::estimated_streaming_height,
     selection_service::{SelectionFailure, SelectionService},
     translation::{ContentType, LanguageProfile, TranslationMode, TranslationRequest},
-    translation_service::TranslationService,
+    translation_service::{TranslationEvent, TranslationProgress, TranslationService},
     translation_task::{RetryAction, SelectionAction, TranslationTask, TriggerAction},
 };
+
+enum OverlayShowPlan {
+    AlreadyShown,
+    Deferred {
+        context: ForegroundContext,
+        anchor: ScreenRect,
+    },
+}
+
+enum DeferredOverlayState {
+    Waiting {
+        context: ForegroundContext,
+        anchor: ScreenRect,
+        phase: CapturePhase,
+    },
+    Shown,
+    Finished,
+}
 
 #[derive(Clone)]
 pub struct CaptureCoordinator {
@@ -43,6 +63,8 @@ struct PipelineFailure {
 struct PreparedTranslation {
     request: TranslationRequest,
     backend: ModelBackend,
+    raw_context_before: Option<String>,
+    raw_context_after: Option<String>,
 }
 
 impl CaptureCoordinator {
@@ -125,8 +147,8 @@ impl CaptureCoordinator {
                 return;
             }
         };
-        let capture_academic_context =
-            app.state::<ModelConfigStore>().get().mode == TranslationMode::Academic;
+        let current_config = app.state::<ModelConfigStore>().get();
+        let capture_academic_context = current_config.mode == TranslationMode::Academic;
         let initial_payload = CapturePayload {
             request_id: request.id,
             phase: CapturePhase::Capturing,
@@ -145,6 +167,7 @@ impl CaptureCoordinator {
             language_profile: None,
             translation_mode: None,
             tone_note: None,
+            ui_language: current_config.language,
         };
         {
             let _coordination = self
@@ -206,10 +229,11 @@ impl CaptureCoordinator {
                             "selection capture completed"
                         );
                         let anchor = selection.selection_rect.unwrap_or_else(cursor_anchor);
+                        let initial_phase = initial_translation_phase(&app, &model_config);
                         (
                             CapturePayload {
                                 request_id: request.id,
-                                phase: CapturePhase::Translating,
+                                phase: initial_phase,
                                 success: false,
                                 text: String::new(),
                                 application_name: selection
@@ -228,11 +252,14 @@ impl CaptureCoordinator {
                                 language_profile: Some(language_profile),
                                 translation_mode: Some(model_config.mode),
                                 tone_note: None,
+                                ui_language: model_config.language,
                             },
                             anchor,
                             Some(PreparedTranslation {
                                 request: translation_request,
                                 backend: model_config.backend,
+                                raw_context_before: selection.context_before,
+                                raw_context_after: selection.context_after,
                             }),
                         )
                     }
@@ -259,6 +286,7 @@ impl CaptureCoordinator {
                             error_code = %failure.code,
                             "selection capture failed"
                         );
+                        let ui_language = app.state::<ModelConfigStore>().get().language;
                         (
                             CapturePayload {
                                 request_id: request.id,
@@ -271,13 +299,22 @@ impl CaptureCoordinator {
                                 elapsed_ms: elapsed,
                                 selection_rect: None,
                                 error_code: Some(failure.code.clone()),
-                                error_message: Some(if failure.code == "NO_TEXT_SELECTED" { "请先选择文字".into() } else { failure.message }),
+                                error_message: Some(if failure.code == "NO_TEXT_SELECTED" {
+                                    if ui_language.is_english() {
+                                        "Select text first".into()
+                                    } else {
+                                        "请先选择文字".into()
+                                    }
+                                } else {
+                                    failure.message
+                                }),
                                 focus_preserved: true,
                                 clipboard_restored: failure.clipboard_restored,
                                 warning_code: failure.warning_code,
                                 language_profile: None,
                                 translation_mode: None,
                                 tone_note: None,
+                                ui_language,
                             },
                             cursor_anchor(),
                             None,
@@ -305,8 +342,11 @@ impl CaptureCoordinator {
                         request.clone(),
                         payload.clone(),
                         prepared.request.clone(),
+                        prepared.raw_context_before.clone(),
+                        prepared.raw_context_after.clone(),
                         started,
                         Some(wait_for_display),
+                        OverlayShowPlan::AlreadyShown,
                     );
                     local_display_gate = Some(display_ready);
                 }
@@ -351,8 +391,11 @@ impl CaptureCoordinator {
                         request.clone(),
                         payload,
                         prepared.request,
+                        prepared.raw_context_before,
+                        prepared.raw_context_after,
                         started,
                         None,
+                        OverlayShowPlan::AlreadyShown,
                     );
                 }
             });
@@ -420,9 +463,10 @@ impl CaptureCoordinator {
             selection.context_after.clone(),
         );
         let anchor = selection.selection_rect.unwrap_or_else(cursor_anchor);
+        let initial_phase = initial_translation_phase(&app, &model_config);
         let mut payload = CapturePayload {
             request_id: request.id,
-            phase: CapturePhase::Translating,
+            phase: initial_phase,
             success: false,
             text: String::new(),
             application_name: context.application_name.clone(),
@@ -438,6 +482,7 @@ impl CaptureCoordinator {
             language_profile: Some(language_profile),
             translation_mode: Some(model_config.mode),
             tone_note: None,
+            ui_language: model_config.language,
         };
         info!(
             application = %context.application_name,
@@ -460,48 +505,79 @@ impl CaptureCoordinator {
         let prepared = PreparedTranslation {
             request: translation_request,
             backend: model_config.backend,
+            raw_context_before: selection.context_before,
+            raw_context_after: selection.context_after,
         };
-        let mut local_display_gate = None;
-        if should_prestart_translation(prepared.backend) {
-            let (display_ready, wait_for_display) = tauri::async_runtime::channel(1);
-            self.start_translation(
-                app.clone(),
-                request.clone(),
-                payload.clone(),
-                prepared.request.clone(),
-                started,
-                Some(wait_for_display),
-            );
-            local_display_gate = Some(display_ready);
-        }
-
-        match self.overlay.show(&app, &payload, &context, anchor) {
-            Ok(focus_preserved) => {
-                payload.focus_preserved = focus_preserved;
-                if !focus_preserved {
-                    let _ = self.overlay.hide(&app);
+        // Cold-start model loading shows immediately so the user gets instant feedback.
+        // Warm local models and APIs send the request FIRST and hold off showing any
+        // loading pill for 300ms so fast results unfurl cleanly in one shot.
+        if initial_phase == CapturePhase::LoadingModel {
+            let mut local_display_gate = None;
+            if should_prestart_translation(prepared.backend) {
+                let (display_ready, wait_for_display) = tauri::async_runtime::channel(1);
+                self.start_translation(
+                    app.clone(),
+                    request.clone(),
+                    payload.clone(),
+                    prepared.request.clone(),
+                    prepared.raw_context_before.clone(),
+                    prepared.raw_context_after.clone(),
+                    started,
+                    Some(wait_for_display),
+                    OverlayShowPlan::AlreadyShown,
+                );
+                local_display_gate = Some(display_ready);
+            }
+            match self.overlay.show(&app, &payload, &context, anchor) {
+                Ok(focus_preserved) => {
+                    payload.focus_preserved = focus_preserved;
+                    if !focus_preserved {
+                        let _ = self.overlay.hide(&app);
+                        return false;
+                    }
+                }
+                Err(error) => {
+                    error!(
+                        application = %context.application_name,
+                        capture_method = %payload.capture_method,
+                        text_length = 0,
+                        elapsed_ms = payload.elapsed_ms,
+                        error_code = "OVERLAY_SHOW_FAILED",
+                        %error,
+                        "selection-button translation overlay failed to show"
+                    );
                     return false;
                 }
             }
-            Err(error) => {
-                error!(
-                    application = %context.application_name,
-                    capture_method = %payload.capture_method,
-                    text_length = 0,
-                    elapsed_ms = payload.elapsed_ms,
-                    error_code = "OVERLAY_SHOW_FAILED",
-                    %error,
-                    "selection-button translation overlay failed to show"
+            if let Some(display_ready) = local_display_gate {
+                let _ = display_ready.try_send(());
+            } else {
+                self.start_translation(
+                    app,
+                    request,
+                    payload,
+                    prepared.request,
+                    prepared.raw_context_before,
+                    prepared.raw_context_after,
+                    started,
+                    None,
+                    OverlayShowPlan::AlreadyShown,
                 );
-                return false;
             }
+            return true;
         }
 
-        if let Some(display_ready) = local_display_gate {
-            let _ = display_ready.try_send(());
-        } else {
-            self.start_translation(app, request, payload, prepared.request, started, None);
-        }
+        self.start_translation(
+            app,
+            request,
+            payload,
+            prepared.request,
+            prepared.raw_context_before,
+            prepared.raw_context_after,
+            started,
+            None,
+            OverlayShowPlan::Deferred { context, anchor },
+        );
         true
     }
 
@@ -533,9 +609,11 @@ impl CaptureCoordinator {
             RetryAction::Translate(request, source) => (request, source),
         };
         let context = context.expect("translation retry has captured foreground identity");
+        let model_config = app.state::<ModelConfigStore>().get();
+        let initial_phase = initial_translation_phase(&app, &model_config);
         self.overlay.begin_request(request.id);
         payload.request_id = request.id;
-        payload.phase = CapturePhase::Translating;
+        payload.phase = initial_phase;
         payload.success = false;
         payload.text.clear();
         payload.tone_note = None;
@@ -546,37 +624,332 @@ impl CaptureCoordinator {
         if !self.overlay.show_retry(&app, &payload, &context, anchor)? {
             return Ok(false);
         }
-        self.start_translation(app, request, payload, source, Instant::now(), None);
+        let raw_before = source.context_before.clone();
+        let raw_after = source.context_after.clone();
+        self.start_translation(
+            app,
+            request,
+            payload,
+            source,
+            raw_before,
+            raw_after,
+            Instant::now(),
+            None,
+            OverlayShowPlan::AlreadyShown,
+        );
+        Ok(true)
+    }
+
+    /// Retranslate the currently displayed source in-place using the requested mode.
+    pub fn retranslate_with_mode(
+        &self,
+        app: AppHandle,
+        request_id: u64,
+        mode: TranslationMode,
+    ) -> Result<bool, String> {
+        let _guard = self.coordination.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut payload) = app
+            .state::<crate::latest_capture_store::LatestCaptureStore>()
+            .get()
+            .filter(|p| p.request_id == request_id)
+        else {
+            return Ok(false);
+        };
+        let Some(retranslate) =
+            self.task()
+                .retranslate_with_mode(request_id, mode, Some(&payload))?
+        else {
+            return Ok(false);
+        };
+        let context = ForegroundContext::capture().unwrap_or(retranslate.context);
+        let model_config = app.state::<ModelConfigStore>().get();
+        let initial_phase = initial_translation_phase(&app, &model_config);
+        self.overlay
+            .begin_request_preserving_position(retranslate.request.id);
+        payload.request_id = retranslate.request.id;
+        payload.phase = initial_phase;
+        payload.success = false;
+        payload.text.clear();
+        payload.tone_note = None;
+        payload.error_code = None;
+        payload.error_message = None;
+        payload.elapsed_ms = 0;
+        payload.translation_mode = Some(mode);
+        payload.ui_language = app.state::<ModelConfigStore>().get().language;
+        let anchor = retranslate
+            .selection_rect
+            .or(payload.selection_rect)
+            .unwrap_or_else(cursor_anchor);
+        if !self.overlay.show_retry(&app, &payload, &context, anchor)? {
+            return Ok(false);
+        }
+        self.start_translation(
+            app,
+            retranslate.request,
+            payload,
+            retranslate.translation,
+            retranslate.raw_context_before,
+            retranslate.raw_context_after,
+            Instant::now(),
+            None,
+            OverlayShowPlan::AlreadyShown,
+        );
         Ok(true)
     }
 
     // Callers hold coordination through task registration and display commit.
     // The task state guard is released before spawning or touching the window.
+    #[allow(clippy::too_many_arguments)]
     fn start_translation(
         &self,
         app: AppHandle,
         request: CaptureRequest,
         base_payload: CapturePayload,
         translation_request: TranslationRequest,
+        raw_context_before: Option<String>,
+        raw_context_after: Option<String>,
         started: Instant,
         mut display_ready: Option<tauri::async_runtime::Receiver<()>>,
+        show_plan: OverlayShowPlan,
     ) {
         if let Ok(context) = ForegroundContext::capture() {
             let config = app.state::<ModelConfigStore>().get();
-            self.task()
-                .started(&request, translation_request.clone(), config, context);
+            self.task().started_with_metadata(
+                &request,
+                translation_request.clone(),
+                config,
+                context,
+                base_payload.selection_rect,
+                raw_context_before,
+                raw_context_after,
+            );
         }
+
+        const QUIET_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_millis(300);
+        // Keep short/medium translations on the waiting pill until complete so they
+        // unfold cleanly once; only genuine long passages past 3.5s promote to streaming.
+        const STREAMING_DEFER_THRESHOLD: std::time::Duration =
+            std::time::Duration::from_millis(3500);
+        const MIN_STREAMING_PREVIEW_CHARS: usize = 12;
+        const STREAMING_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(45);
+
+        let deferred_state = Arc::new(Mutex::new(match show_plan {
+            OverlayShowPlan::AlreadyShown => DeferredOverlayState::Shown,
+            OverlayShowPlan::Deferred { context, anchor } => DeferredOverlayState::Waiting {
+                context,
+                anchor,
+                phase: base_payload.phase,
+            },
+        }));
+
+        // Deferred 300ms grace timer: only pops the waiting pill if the model has not
+        // already completed inside the silent buffer.
+        if matches!(
+            *deferred_state.lock().unwrap_or_else(|e| e.into_inner()),
+            DeferredOverlayState::Waiting { .. }
+        ) {
+            let timer_coordinator = self.clone();
+            let timer_app = app.clone();
+            let timer_request = request.clone();
+            let timer_payload = base_payload.clone();
+            let timer_state = Arc::clone(&deferred_state);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(QUIET_GRACE_PERIOD).await;
+                let _coordination = timer_coordinator
+                    .coordination
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !timer_coordinator.task().is_current(&timer_request) {
+                    return;
+                }
+                let mut state_guard = timer_state.lock().unwrap_or_else(|e| e.into_inner());
+                let (context, anchor, phase) = match &*state_guard {
+                    DeferredOverlayState::Waiting {
+                        context,
+                        anchor,
+                        phase,
+                    } => (context.clone(), *anchor, *phase),
+                    _ => return,
+                };
+                if !context.is_valid_and_foreground() {
+                    *state_guard = DeferredOverlayState::Finished;
+                    return;
+                }
+                let mut pill_payload = timer_payload;
+                pill_payload.phase = phase;
+                pill_payload.elapsed_ms = started.elapsed().as_millis();
+                match timer_coordinator
+                    .overlay
+                    .show(&timer_app, &pill_payload, &context, anchor)
+                {
+                    Ok(true) => {
+                        *state_guard = DeferredOverlayState::Shown;
+                    }
+                    Ok(false) => {
+                        let _ = timer_coordinator.overlay.hide(&timer_app);
+                        *state_guard = DeferredOverlayState::Finished;
+                    }
+                    Err(_) => {
+                        *state_guard = DeferredOverlayState::Finished;
+                    }
+                }
+            });
+        }
+
         let coordinator = self.clone();
         tauri::async_runtime::spawn(async move {
             let service = app.state::<TranslationService>().inner().clone();
             let request_started_ms = started.elapsed().as_millis();
             let model_started = Instant::now();
-            let result = service.translate(&translation_request).await;
+            let mut last_stream_emit: Option<Instant> = None;
+            let mut last_phase = base_payload.phase;
+            let mut display_gate_ready = display_ready.is_none();
+            let result = service
+                .translate_streaming_with_events(&translation_request, |event| {
+                    if !coordinator.task().is_current(&request) {
+                        return;
+                    }
+                    if !display_gate_ready {
+                        if let Some(receiver) = display_ready.as_mut() {
+                            match receiver.try_recv() {
+                                Ok(()) => {
+                                    display_gate_ready = true;
+                                    display_ready = None;
+                                }
+                                Err(_) => return,
+                            }
+                        } else {
+                            display_gate_ready = true;
+                        }
+                    }
+                    match event {
+                        TranslationEvent::Phase(progress) => {
+                            let next_phase = match progress {
+                                TranslationProgress::LoadingModel => CapturePhase::LoadingModel,
+                                TranslationProgress::Thinking => CapturePhase::Thinking,
+                                TranslationProgress::Translating => CapturePhase::Translating,
+                            };
+                            if next_phase == last_phase {
+                                return;
+                            }
+                            last_phase = next_phase;
+                            // If still inside the 300ms silent grace window, record the
+                            // latest phase (or show immediately for cold-start LoadingModel).
+                            let shown_already = {
+                                let _coordination = coordinator
+                                    .coordination
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let mut state_guard =
+                                    deferred_state.lock().unwrap_or_else(|e| e.into_inner());
+                                match &mut *state_guard {
+                                    DeferredOverlayState::Waiting {
+                                        context,
+                                        anchor,
+                                        phase,
+                                    } => {
+                                        *phase = next_phase;
+                                        if next_phase == CapturePhase::LoadingModel
+                                            && context.is_valid_and_foreground()
+                                        {
+                                            let mut pill_payload = base_payload.clone();
+                                            pill_payload.phase = CapturePhase::LoadingModel;
+                                            pill_payload.elapsed_ms = started.elapsed().as_millis();
+                                            if coordinator
+                                                .overlay
+                                                .show(&app, &pill_payload, context, *anchor)
+                                                .unwrap_or(false)
+                                            {
+                                                *state_guard = DeferredOverlayState::Shown;
+                                            }
+                                        }
+                                        false
+                                    }
+                                    DeferredOverlayState::Shown => true,
+                                    DeferredOverlayState::Finished => return,
+                                }
+                            };
+                            if !shown_already {
+                                return;
+                            }
+                            let mut phase_payload = base_payload.clone();
+                            phase_payload.phase = next_phase;
+                            phase_payload.success = false;
+                            phase_payload.text.clear();
+                            phase_payload.elapsed_ms = started.elapsed().as_millis();
+                            let _ = coordinator
+                                .overlay
+                                .update_loading_phase(&app, &phase_payload);
+                        }
+                        TranslationEvent::Preview(preview) => {
+                            let now = Instant::now();
+                            let is_shown = matches!(
+                                *deferred_state.lock().unwrap_or_else(|e| e.into_inner()),
+                                DeferredOverlayState::Shown
+                            );
+                            if last_stream_emit.is_none() {
+                                // Switch waiting pill from Thinking -> Translating as soon as
+                                // visible translation tokens start flowing.
+                                if last_phase == CapturePhase::Thinking {
+                                    last_phase = CapturePhase::Translating;
+                                    if is_shown {
+                                        let mut phase_payload = base_payload.clone();
+                                        phase_payload.phase = CapturePhase::Translating;
+                                        phase_payload.success = false;
+                                        phase_payload.text.clear();
+                                        phase_payload.elapsed_ms = started.elapsed().as_millis();
+                                        let _ = coordinator
+                                            .overlay
+                                            .update_loading_phase(&app, &phase_payload);
+                                    } else if let DeferredOverlayState::Waiting { phase, .. } =
+                                        &mut *deferred_state
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                    {
+                                        *phase = CapturePhase::Translating;
+                                    }
+                                }
+                                if !is_shown
+                                    || model_started.elapsed() < STREAMING_DEFER_THRESHOLD
+                                    || preview.chars().count() < MIN_STREAMING_PREVIEW_CHARS
+                                {
+                                    return;
+                                }
+                            } else if last_stream_emit.is_some_and(|prev| {
+                                now.duration_since(prev) < STREAMING_EMIT_INTERVAL
+                            }) {
+                                return;
+                            }
+                            let locked_height = if last_stream_emit.is_none() {
+                                Some(estimated_streaming_height(
+                                    &translation_request.source_text,
+                                    preview,
+                                ))
+                            } else {
+                                None
+                            };
+                            last_stream_emit = Some(now);
+                            last_phase = CapturePhase::Translating;
+                            let mut stream_payload = base_payload.clone();
+                            stream_payload.phase = CapturePhase::Translating;
+                            stream_payload.success = false;
+                            stream_payload.text = preview.to_owned();
+                            stream_payload.elapsed_ms = started.elapsed().as_millis();
+                            let _ = coordinator.overlay.update_streaming(
+                                &app,
+                                &stream_payload,
+                                locked_height,
+                            );
+                        }
+                    }
+                })
+                .await;
             let model_elapsed_ms = model_started.elapsed().as_millis();
             if !coordinator.task().is_current(&request) {
                 return;
             }
-            if let Some(receiver) = display_ready.as_mut()
+            if !display_gate_ready
+                && let Some(receiver) = display_ready.as_mut()
                 && receiver.recv().await.is_none()
             {
                 info!(
@@ -650,25 +1023,77 @@ impl CaptureCoordinator {
                 }
             }
 
-            match coordinator
-                .overlay
-                .update(&app, &final_payload, explanation_request)
-            {
-                Ok(()) => {}
-                Err(_) if coordinator.task().is_current(&request) => {
-                    warn!(
-                        application = %final_payload.application_name,
-                        capture_method = "model-translation",
-                        text_length = 0,
-                        elapsed_ms = final_payload.elapsed_ms,
-                        error_code = "OVERLAY_UPDATE_FAILED",
-                        "translation result could not update the overlay"
-                    );
+            let direct_show = {
+                let mut state_guard = deferred_state.lock().unwrap_or_else(|e| e.into_inner());
+                let previous = std::mem::replace(&mut *state_guard, DeferredOverlayState::Finished);
+                match previous {
+                    DeferredOverlayState::Waiting {
+                        context, anchor, ..
+                    } => Some((context, anchor)),
+                    DeferredOverlayState::Shown => None,
+                    DeferredOverlayState::Finished => return,
                 }
-                Err(_) => {}
+            };
+
+            if let Some((context, anchor)) = direct_show {
+                if !context.is_valid_and_foreground() {
+                    return;
+                }
+                match coordinator.overlay.show_result(
+                    &app,
+                    &final_payload,
+                    &context,
+                    anchor,
+                    explanation_request,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = coordinator.overlay.hide(&app);
+                    }
+                    Err(_) if coordinator.task().is_current(&request) => {
+                        warn!(
+                            application = %final_payload.application_name,
+                            capture_method = "model-translation",
+                            text_length = 0,
+                            elapsed_ms = final_payload.elapsed_ms,
+                            error_code = "OVERLAY_SHOW_FAILED",
+                            "direct translation result could not show the overlay"
+                        );
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                match coordinator
+                    .overlay
+                    .update(&app, &final_payload, explanation_request)
+                {
+                    Ok(()) => {}
+                    Err(_) if coordinator.task().is_current(&request) => {
+                        warn!(
+                            application = %final_payload.application_name,
+                            capture_method = "model-translation",
+                            text_length = 0,
+                            elapsed_ms = final_payload.elapsed_ms,
+                            error_code = "OVERLAY_UPDATE_FAILED",
+                            "translation result could not update the overlay"
+                        );
+                    }
+                    Err(_) => {}
+                }
             }
         });
     }
+}
+
+fn initial_translation_phase(app: &AppHandle, config: &ModelConfig) -> CapturePhase {
+    if config.backend == ModelBackend::Local
+        && config.has_native_llama_model()
+        && let Some(llama) = app.try_state::<LlamaRuntime>()
+        && !llama.is_warm_for(&config.local_llama)
+    {
+        return CapturePhase::LoadingModel;
+    }
+    CapturePhase::Translating
 }
 
 fn run_pipeline(

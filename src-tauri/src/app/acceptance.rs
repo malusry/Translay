@@ -66,6 +66,7 @@ fn fixture(sample: &str) -> CapturePayload {
         language_profile: None,
         translation_mode: Some(TranslationMode::Academic),
         tone_note: None,
+        ui_language: crate::model_config::UiLanguage::ZhCn,
     }
 }
 

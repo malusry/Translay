@@ -1,13 +1,6 @@
 :root {
   color-scheme: light dark;
-  --selection-button-shadow-contact: light-dark(
-    rgba(28, 30, 38, 0.24),
-    rgba(0, 0, 0, 0.52)
-  );
-  --selection-button-shadow-ambient: light-dark(
-    rgba(28, 30, 38, 0.11),
-    rgba(0, 0, 0, 0.26)
-  );
+  background: transparent;
 }
 
 html,
@@ -17,7 +10,7 @@ body,
   height: 100%;
   margin: 0;
   overflow: hidden;
-  background: transparent;
+  background: transparent !important;
 }
 
 .selection-button-shell {
@@ -26,86 +19,155 @@ body,
   width: 100%;
   height: 100%;
   place-items: center;
+  background: transparent !important;
   opacity: 1;
   transition: none;
 }
 
 .selection-button-shell[data-visible="false"] {
   opacity: 0;
-  transition: opacity 120ms ease-out;
+  transition: opacity 110ms ease-out;
 }
 
+/* 100% transparent unboxed 34x34 hit target around the 24x24 prism spark */
 .selection-button {
   box-sizing: border-box;
   display: grid;
-  width: 40px;
-  height: 40px;
+  width: 34px;
+  height: 34px;
   margin: 0;
   padding: 0;
   place-items: center;
   border: 0;
-  background: transparent;
+  background: transparent !important;
+  box-shadow: none !important;
   cursor: pointer;
-  opacity: 0.9;
-  outline: none;
+  opacity: 0.96;
+  outline: none !important;
+  appearance: none;
+  -webkit-appearance: none;
   -webkit-tap-highlight-color: transparent;
-  transform: translate3d(0, 0, 0);
-  transition: opacity 140ms ease;
+  animation: selection-prism-bloom 145ms cubic-bezier(0.22, 0.85, 0.32, 1) both;
 }
 
-.selection-button:hover {
-  opacity: 1;
+@keyframes selection-prism-bloom {
+  from {
+    opacity: 0;
+    transform: scale(0.76) rotate(-10deg);
+  }
+  to {
+    opacity: 0.96;
+    transform: scale(1) rotate(0deg);
+  }
 }
 
+.selection-button:hover,
+.selection-button:focus,
+.selection-button:focus-visible,
 .selection-button:active {
-  opacity: 0.98;
-  transition-duration: 60ms;
+  opacity: 1;
+  background: transparent !important;
+  box-shadow: none !important;
+  outline: none !important;
 }
 
+/* Zero outer halo/blur cloud: only the prism star itself subtly brightens from within */
 .selection-button-mark {
   display: block;
   width: 24px;
   height: 24px;
+  overflow: visible;
   pointer-events: none;
   user-select: none;
-  filter:
-    drop-shadow(0 0.5px 0.35px var(--selection-button-shadow-contact))
-    drop-shadow(0 1.25px 1.5px var(--selection-button-shadow-ambient));
-  transition: filter 140ms cubic-bezier(0.2, 0.75, 0.35, 1);
-  will-change: filter;
+  filter: none;
+  transition:
+    transform 210ms cubic-bezier(0.22, 0.85, 0.32, 1),
+    filter 190ms ease;
+  will-change: transform, filter;
+}
+
+.selection-button-mark .prism-main {
+  transform-origin: 28px 34px;
+  transition: transform 240ms cubic-bezier(0.22, 0.85, 0.32, 1);
+}
+
+.selection-button-mark .prism-mini {
+  transform-origin: 50px 15px;
+  transition: transform 240ms cubic-bezier(0.22, 0.85, 0.32, 1);
+}
+
+.selection-button-mark .prism-core,
+.selection-button-mark .prism-mini-core,
+.selection-button-mark .prism-facet {
+  transition:
+    fill-opacity 180ms ease,
+    opacity 180ms ease;
 }
 
 .selection-button:hover .selection-button-mark,
 .selection-button:focus-visible .selection-button-mark {
-  filter:
-    drop-shadow(0 0.65px 0.45px var(--selection-button-shadow-contact))
-    drop-shadow(0 1.8px 2px var(--selection-button-shadow-ambient));
+  transform: translateY(-1px) scale(1.1);
+  filter: brightness(1.16) saturate(1.12);
 }
 
-.selection-button:focus-visible {
+.selection-button:hover .prism-core,
+.selection-button:focus-visible .prism-core {
+  fill-opacity: 0.92;
+}
+
+.selection-button:hover .prism-mini-core,
+.selection-button:focus-visible .prism-mini-core {
+  fill-opacity: 0.88;
+}
+
+.selection-button:hover .prism-facet,
+.selection-button:focus-visible .prism-facet {
   opacity: 1;
 }
 
+.selection-button:hover .prism-main,
+.selection-button:focus-visible .prism-main {
+  transform: rotate(12deg) scale(1.03);
+}
+
+.selection-button:hover .prism-mini,
+.selection-button:focus-visible .prism-mini {
+  transform: rotate(-20deg) scale(1.18);
+}
+
 .selection-button:active .selection-button-mark {
-  filter:
-    drop-shadow(0 0.3px 0.3px var(--selection-button-shadow-contact))
-    drop-shadow(0 0.7px 0.8px var(--selection-button-shadow-ambient));
+  transform: translateY(0) scale(0.94);
+  transition-duration: 75ms;
+  filter: brightness(1.28) saturate(1.18);
+}
+
+.selection-button:active .prism-core,
+.selection-button:active .prism-mini-core {
+  fill-opacity: 1;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .selection-button-shell[data-visible="false"] {
     transition: none;
   }
+
   .selection-button {
+    animation: none;
+  }
+
+  .selection-button-mark,
+  .selection-button-mark .prism-main,
+  .selection-button-mark .prism-mini,
+  .selection-button-mark .prism-core,
+  .selection-button-mark .prism-mini-core,
+  .selection-button-mark .prism-facet {
     transition: none;
   }
 
-  .selection-button:hover,
-  .selection-button:active {
+  .selection-button:hover .selection-button-mark,
+  .selection-button:active .selection-button-mark,
+  .selection-button:hover .prism-main,
+  .selection-button:hover .prism-mini {
     transform: none;
-  }
-
-  .selection-button-mark {
-    transition: none;
   }
 }

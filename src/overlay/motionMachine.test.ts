@@ -100,4 +100,48 @@ describe("overlay motion state machine", () => {
       reduceMotionState(current, { type: "hidden", requestId: 7 }),
     ).toEqual(initialMotionState);
   });
+
+  test("direct or cached results stage unfurl preparation before revealing", () => {
+    const preparing = reduceMotionState(initialMotionState, {
+      type: "prepare-unfurl",
+      requestId: 12,
+    });
+    expect(preparing).toMatchObject({
+      requestId: 12,
+      phase: "preparing",
+      revealMode: "unfurl",
+      loadingGeometry: null,
+    });
+    const revealing = reduceMotionState(preparing, {
+      type: "reveal",
+      requestId: 12,
+    });
+    expect(revealing).toMatchObject({
+      requestId: 12,
+      phase: "revealing",
+      revealMode: "unfurl",
+    });
+    const settled = reduceMotionState(revealing, {
+      type: "settle",
+      requestId: 12,
+    });
+    expect(settled.phase).toBe("settled");
+
+    // A newer cached request can also supersede a dismissing previous request.
+    const dismissing = reduceMotionState(settled, {
+      type: "dismiss",
+      requestId: 12,
+      reason: "manual",
+    });
+    const nextUnfurl = reduceMotionState(dismissing, {
+      type: "prepare-unfurl",
+      requestId: 13,
+    });
+    expect(nextUnfurl).toMatchObject({
+      requestId: 13,
+      phase: "preparing",
+      revealMode: "unfurl",
+      dismissReason: null,
+    });
+  });
 });

@@ -32,6 +32,9 @@ impl ShutdownCoordinator {
         app.state::<super::windows::SettingsWindow>().stop();
         app.state::<super::tray_menu::TrayMenu>().stop();
         super::tray::stop_clicks(app);
+        if let Some(llama) = app.try_state::<crate::llama_runtime::LlamaRuntime>() {
+            let _ = llama.stop_now();
+        }
 
         self.captures.cancel_current();
         if let Err(error) = self.hotkeys.unregister(app) {

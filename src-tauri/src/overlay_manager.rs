@@ -11,15 +11,17 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager};
 use tracing::warn;
 use windows::Win32::{
-    Foundation::{HWND, RECT},
-    Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect},
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect,
+    },
     UI::{
         HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
             GWL_EXSTYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST,
             IsWindowVisible, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-            SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW,
+            SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         },
     },
 };
@@ -27,7 +29,7 @@ use windows::Win32::{
 use crate::{
     config::{
         OVERLAY_DELIVERY_TIMEOUT, OVERLAY_DISMISS_COMPLETION_TIMEOUT, OVERLAY_EXPANDED_MAX_HEIGHT,
-        OVERLAY_GAP, OVERLAY_MIN_WIDTH,
+        OVERLAY_GAP, OVERLAY_LOADING_HEIGHT, OVERLAY_MIN_WIDTH,
     },
     explanation::ExplanationRequest,
     foreground_context::ForegroundContext,
@@ -35,7 +37,8 @@ use crate::{
     models::{CapturePayload, ScreenRect},
     overlay_policy::{
         DismissalClock, DismissalHandshakeState, auto_hide_delay, calculate_overlay_position,
-        clamp_overlay_position, dismissal_handshake_state, overlay_logical_size, scale_for_dpi,
+        clamp_overlay_position, dismissal_handshake_state, overlay_logical_size,
+        preserve_overlay_position, scale_for_dpi,
     },
 };
 
@@ -46,13 +49,23 @@ struct OverlayLayoutContext {
     dpi: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OverlayDragState {
+    request_id: u64,
+    start_cursor: POINT,
+    start_window: RECT,
+}
+
 #[derive(Clone, Default)]
 pub struct OverlayManager {
     visible: Arc<AtomicBool>,
     shown_request: Arc<AtomicU64>,
     hovered: Arc<AtomicBool>,
+    manually_positioned: Arc<AtomicBool>,
+    streaming_expanded: Arc<AtomicBool>,
     lifecycle: Arc<Mutex<()>>,
     layout: Arc<Mutex<Option<OverlayLayoutContext>>>,
+    drag: Arc<Mutex<Option<OverlayDragState>>>,
     latest_capture: LatestCaptureStore,
 }
 
@@ -62,14 +75,27 @@ impl OverlayManager {
             visible: Arc::new(AtomicBool::new(false)),
             shown_request: Arc::new(AtomicU64::new(0)),
             hovered: Arc::new(AtomicBool::new(false)),
+            manually_positioned: Arc::new(AtomicBool::new(false)),
+            streaming_expanded: Arc::new(AtomicBool::new(false)),
             lifecycle: Arc::new(Mutex::new(())),
             layout: Arc::new(Mutex::new(None)),
+            drag: Arc::new(Mutex::new(None)),
             latest_capture,
         }
     }
 
     pub fn begin_request(&self, request_id: u64) {
         self.hovered.store(false, Ordering::Release);
+        self.manually_positioned.store(false, Ordering::Release);
+        self.streaming_expanded.store(false, Ordering::Release);
+        *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.latest_capture.begin_request(request_id);
+    }
+
+    pub fn begin_request_preserving_position(&self, request_id: u64) {
+        self.hovered.store(false, Ordering::Release);
+        self.streaming_expanded.store(false, Ordering::Release);
+        *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.latest_capture.begin_request(request_id);
     }
 
@@ -100,7 +126,18 @@ impl OverlayManager {
         original: &ForegroundContext,
         anchor: ScreenRect,
     ) -> Result<bool, String> {
-        self.show_internal(app, payload, original, anchor, false)
+        self.show_internal(app, payload, original, anchor, false, None)
+    }
+
+    pub fn show_result(
+        &self,
+        app: &AppHandle,
+        payload: &CapturePayload,
+        original: &ForegroundContext,
+        anchor: ScreenRect,
+        explanation_request: Option<ExplanationRequest>,
+    ) -> Result<bool, String> {
+        self.show_internal(app, payload, original, anchor, false, explanation_request)
     }
 
     pub fn show_retry(
@@ -110,7 +147,7 @@ impl OverlayManager {
         original: &ForegroundContext,
         anchor: ScreenRect,
     ) -> Result<bool, String> {
-        self.show_internal(app, payload, original, anchor, true)
+        self.show_internal(app, payload, original, anchor, true, None)
     }
 
     fn show_internal(
@@ -120,6 +157,7 @@ impl OverlayManager {
         original: &ForegroundContext,
         anchor: ScreenRect,
         preserve_bounds: bool,
+        explanation_request: Option<ExplanationRequest>,
     ) -> Result<bool, String> {
         let _lifecycle = self
             .lifecycle
@@ -129,6 +167,13 @@ impl OverlayManager {
         // has not mounted yet, get_latest_capture can recover this payload.
         if !self.latest_capture.store(payload.clone()) {
             return Err("拒绝显示已经过期的捕获结果".to_owned());
+        }
+        if let Some(explanation_request) = explanation_request
+            && !self
+                .latest_capture
+                .store_explanation_request(explanation_request)
+        {
+            return Err("解释上下文已被更新请求取代".to_owned());
         }
         let window = app
             .get_webview_window("overlay")
@@ -238,15 +283,224 @@ impl OverlayManager {
             .layout
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(layout) = layout {
+        let manually_positioned = self.manually_positioned.load(Ordering::Acquire);
+        let was_streaming = self.streaming_expanded.load(Ordering::Acquire);
+        // When a streamed translation finishes, keep the current native bounds intact
+        // so the frontend can glide `.overlay-surface` smoothly to the exact final height
+        // before silently syncing the transparent Win32 window.
+        if !(was_streaming && payload.phase == crate::models::CapturePhase::Translated)
+            && let Some(layout) = layout
+        {
             let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-            apply_overlay_layout(hwnd, payload, layout)?;
+            apply_overlay_layout_with_height(
+                hwnd,
+                payload,
+                layout,
+                None,
+                manually_positioned,
+                manually_positioned,
+            )?;
         }
         window
             .emit("capture-result", payload)
             .map_err(|error| error.to_string())?;
         self.schedule_delivery_watchdog(app.clone(), payload.request_id);
         Ok(())
+    }
+
+    pub fn update_loading_phase(
+        &self,
+        app: &AppHandle,
+        payload: &CapturePayload,
+    ) -> Result<(), String> {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.visible.load(Ordering::Acquire)
+            || self.shown_request.load(Ordering::Acquire) != payload.request_id
+        {
+            return Ok(());
+        }
+        if !self.latest_capture.store(payload.clone())
+            || !self.latest_capture.mark_shown(payload.request_id)
+        {
+            return Ok(());
+        }
+        let window = app
+            .get_webview_window("overlay")
+            .ok_or_else(|| "找不到预创建的 overlay 窗口".to_owned())?;
+        let layout = *self
+            .layout
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let manually_positioned = self.manually_positioned.load(Ordering::Acquire);
+        if let Some(layout) = layout {
+            let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+            apply_overlay_layout_with_height(
+                hwnd,
+                payload,
+                layout,
+                None,
+                manually_positioned,
+                manually_positioned,
+            )?;
+        }
+        window
+            .emit("capture-result", payload)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn update_streaming(
+        &self,
+        app: &AppHandle,
+        payload: &CapturePayload,
+        locked_height: Option<i32>,
+    ) -> Result<(), String> {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.visible.load(Ordering::Acquire)
+            || self.shown_request.load(Ordering::Acquire) != payload.request_id
+        {
+            return Ok(());
+        }
+        if !self.latest_capture.store(payload.clone())
+            || !self.latest_capture.mark_shown(payload.request_id)
+        {
+            return Ok(());
+        }
+        let window = app
+            .get_webview_window("overlay")
+            .ok_or_else(|| "找不到预创建的 overlay 窗口".to_owned())?;
+        let already_expanded = self.streaming_expanded.swap(true, Ordering::AcqRel);
+        // Size the window ONCE to the pre-estimated streaming height on initial
+        // promotion; subsequent streaming frames emit text without SetWindowPos jitter.
+        if !already_expanded
+            && let Some(layout) = *self
+                .layout
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+        {
+            let manually_positioned = self.manually_positioned.load(Ordering::Acquire);
+            let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+            apply_overlay_layout_with_height(
+                hwnd,
+                payload,
+                layout,
+                locked_height,
+                manually_positioned,
+                manually_positioned,
+            )?;
+        }
+        window
+            .emit("capture-result", payload)
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub fn begin_drag(&self, app: &AppHandle, request_id: u64) -> bool {
+        if !self.visible.load(Ordering::Acquire)
+            || self.shown_request.load(Ordering::Acquire) != request_id
+        {
+            return false;
+        }
+        let Ok(hwnd) = overlay_hwnd(app) else {
+            return false;
+        };
+        let mut cursor = POINT::default();
+        let mut bounds = RECT::default();
+        // SAFETY: cursor and bounds are valid output pointers and hwnd is live.
+        if unsafe {
+            GetCursorPos(&mut cursor).is_err() || GetWindowRect(hwnd, &mut bounds).is_err()
+        } {
+            return false;
+        }
+        *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = Some(OverlayDragState {
+            request_id,
+            start_cursor: cursor,
+            start_window: bounds,
+        });
+        true
+    }
+
+    pub fn update_drag(&self, app: &AppHandle, request_id: u64) -> bool {
+        if !self.visible.load(Ordering::Acquire)
+            || self.shown_request.load(Ordering::Acquire) != request_id
+        {
+            return false;
+        }
+        let Some(state) = *self.drag.lock().unwrap_or_else(|e| e.into_inner()) else {
+            return false;
+        };
+        if state.request_id != request_id {
+            return false;
+        }
+        let Ok(hwnd) = overlay_hwnd(app) else {
+            return false;
+        };
+        let mut cursor = POINT::default();
+        // SAFETY: cursor is a valid output pointer.
+        if unsafe { GetCursorPos(&mut cursor).is_err() } {
+            return false;
+        }
+        let dx = cursor.x.saturating_sub(state.start_cursor.x);
+        let dy = cursor.y.saturating_sub(state.start_cursor.y);
+        let width = (state.start_window.right - state.start_window.left).max(1);
+        let height = (state.start_window.bottom - state.start_window.top).max(1);
+        let target_x = state.start_window.left.saturating_add(dx);
+        let target_y = state.start_window.top.saturating_add(dy);
+
+        let (work_area, dpi) = monitor_metrics_at_point(cursor).unwrap_or_else(|| {
+            self.layout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .map(|l| (l.work_area, l.dpi))
+                .unwrap_or((
+                    ScreenRect {
+                        left: target_x,
+                        top: target_y,
+                        right: target_x + width,
+                        bottom: target_y + height,
+                    },
+                    96,
+                ))
+        });
+        let clamped = clamp_overlay_position(target_x, target_y, work_area, width, height);
+        // SAFETY: hwnd is live and SWP_NOACTIVATE keeps focus on the source app.
+        let moved = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                clamped.x,
+                clamped.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+            )
+            .is_ok()
+        };
+        if moved {
+            self.manually_positioned.store(true, Ordering::Release);
+            let mut layout = self.layout.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(current) = layout.as_mut() {
+                current.work_area = work_area;
+                current.dpi = dpi;
+            }
+        }
+        moved
+    }
+
+    pub fn end_drag(&self, request_id: u64) -> bool {
+        let mut drag = self.drag.lock().unwrap_or_else(|e| e.into_inner());
+        if drag.is_some_and(|state| state.request_id == request_id) {
+            *drag = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn hide(&self, app: &AppHandle) -> Result<(), String> {
@@ -310,15 +564,18 @@ impl OverlayManager {
         };
         let work_height_logical =
             ((layout.work_area.height() as i64 * 96) / layout.dpi.max(1) as i64) as i32;
+        let minimum_height = OVERLAY_LOADING_HEIGHT;
         let maximum_height = (work_height_logical - 16)
-            .max(60)
+            .max(minimum_height)
             .min(OVERLAY_EXPANDED_MAX_HEIGHT);
+        let manually_positioned = self.manually_positioned.load(Ordering::Acquire);
         apply_overlay_layout_with_height(
             hwnd,
             &payload,
             layout,
-            Some(logical_height.clamp(60, maximum_height)),
-            preserve_position,
+            Some(logical_height.clamp(minimum_height, maximum_height)),
+            preserve_position || manually_positioned,
+            manually_positioned,
         )
         .is_ok()
     }
@@ -378,6 +635,9 @@ impl OverlayManager {
         self.visible.store(false, Ordering::Release);
         self.shown_request.store(0, Ordering::Release);
         self.hovered.store(false, Ordering::Release);
+        self.manually_positioned.store(false, Ordering::Release);
+        self.streaming_expanded.store(false, Ordering::Release);
+        *self.drag.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self
             .layout
             .lock()
@@ -496,7 +756,7 @@ fn apply_overlay_layout(
     payload: &CapturePayload,
     layout: OverlayLayoutContext,
 ) -> Result<(), String> {
-    apply_overlay_layout_with_height(hwnd, payload, layout, None, false)
+    apply_overlay_layout_with_height(hwnd, payload, layout, None, false, false)
 }
 
 fn apply_overlay_layout_with_height(
@@ -505,6 +765,7 @@ fn apply_overlay_layout_with_height(
     layout: OverlayLayoutContext,
     height_override: Option<i32>,
     preserve_position: bool,
+    manually_positioned: bool,
 ) -> Result<(), String> {
     let work_width_logical =
         ((layout.work_area.width() as i64 * 96) / layout.dpi.max(1) as i64) as i32;
@@ -521,12 +782,16 @@ fn apply_overlay_layout_with_height(
         // SAFETY: hwnd is the live overlay window and current_bounds is a valid
         // output buffer for the duration of the call.
         if unsafe { GetWindowRect(hwnd, &mut current_bounds) }.is_ok() {
-            clamp_overlay_position(
+            let current_height = (current_bounds.bottom - current_bounds.top).max(1);
+            preserve_overlay_position(
                 current_bounds.left,
                 current_bounds.top,
+                current_height,
+                layout.anchor,
                 layout.work_area,
                 width,
                 height,
+                manually_positioned,
             )
         } else {
             anchored_position
@@ -619,6 +884,39 @@ fn overlay_hwnd(app: &AppHandle) -> Result<HWND, String> {
         .map_err(|error| error.to_string())
 }
 
+pub(crate) fn monitor_metrics_at_point(point: POINT) -> Option<(ScreenRect, u32)> {
+    // SAFETY: point and MONITORINFO follow their API contracts.
+    unsafe {
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return None;
+        }
+        let mut dpi_x = 0_u32;
+        let mut dpi_y = 0_u32;
+        let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x > 0
+        {
+            dpi_x
+        } else {
+            96
+        };
+        let work = info.rcWork;
+        Some((
+            ScreenRect {
+                left: work.left,
+                top: work.top,
+                right: work.right,
+                bottom: work.bottom,
+            },
+            dpi,
+        ))
+    }
+}
+
 pub(crate) fn monitor_metrics(
     anchor: ScreenRect,
     source_hwnd: HWND,
@@ -705,6 +1003,7 @@ mod tests {
             language_profile: Some(crate::translation::LanguageProfile::analyze(text)),
             translation_mode: Some(crate::translation::TranslationMode::Conversational),
             tone_note: None,
+            ui_language: crate::model_config::UiLanguage::ZhCn,
         }
     }
 

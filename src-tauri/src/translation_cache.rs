@@ -188,12 +188,13 @@ mod tests {
                     .is_none()
             );
         }
-        for field in 0..4 {
+        for field in 0..5 {
             let mut changed = config.clone();
             match field {
                 0 => changed.local.model = "other-model".into(),
                 1 => changed.local.base_url = "http://localhost:12345/v1".into(),
                 2 => changed.reasoning_enabled = !changed.reasoning_enabled,
+                3 => changed.language = crate::model_config::UiLanguage::En,
                 _ => changed.backend = crate::model_config::ModelBackend::Api,
             }
             assert!(

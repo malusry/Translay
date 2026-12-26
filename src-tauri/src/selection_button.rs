@@ -766,6 +766,14 @@ fn clip_button_hit_region(
     bounds: ScreenRect,
     excluded: &[ScreenRect],
 ) -> Result<(), String> {
+    // When nothing overlaps the button, clear any GDI window region so Windows 11
+    // DWM preserves pure per-pixel alpha transparency with zero backing box.
+    if excluded.is_empty() {
+        unsafe {
+            let _ = SetWindowRgn(hwnd, None, false);
+        }
+        return Ok(());
+    }
     // Windows owns the region only after a successful SetWindowRgn. Each
     // temporary subtraction region is deleted on every path.
     unsafe {
@@ -992,10 +1000,10 @@ mod tests {
             assert_ne!(GetWindowRgn(hwnd, region), RGN_ERROR);
             assert!(!PtInRegion(region, 3, 20).as_bool());
             assert!(PtInRegion(region, 20, 20).as_bool());
-            // A subsequent selection must not inherit the previous cutout.
+            // A subsequent selection must not inherit the previous cutout, and an
+            // empty exclusion list clears the GDI region for pure DWM transparency.
             clip_button_hit_region(hwnd, bounds, &[]).unwrap();
-            GetWindowRgn(hwnd, region);
-            assert!(PtInRegion(region, 3, 20).as_bool());
+            assert_eq!(GetWindowRgn(hwnd, region), RGN_ERROR);
             let _ = DeleteObject(region.into());
             DestroyWindow(hwnd).unwrap();
             let manager = SelectionButtonManager::default();

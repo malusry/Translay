@@ -1,24 +1,39 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { CapturePayload, ExplanationContent } from "../shared/types";
+import type {
+  CapturePayload,
+  ExplanationContent,
+  TranslationMode,
+} from "../shared/types";
 
 const commands = {
   acknowledgeCapture: "ack_capture",
+  beginOverlayDrag: "begin_overlay_drag",
   copyTranslation: "copy_translation",
   dismissOverlay: "dismiss_overlay",
+  endOverlayDrag: "end_overlay_drag",
   explainTranslation: "explain_translation",
   cancelExplanation: "cancel_explanation",
   fitOverlayHeight: "fit_overlay_height",
   getLatestCapture: "get_latest_capture",
   overlayFrontendReady: "overlay_frontend_ready",
+  retranslateWithMode: "retranslate_with_mode",
   retryCapture: "retry_capture",
   setOverlayHovered: "set_overlay_hovered",
+  updateOverlayDrag: "update_overlay_drag",
 } as const;
 
 const events = {
   captureResult: "capture-result",
   dismissRequested: "overlay-dismiss-requested",
+  explanationStream: "explanation-stream",
 } as const;
+
+export interface ExplanationStreamPayload {
+  requestId: number;
+  attemptId: number;
+  content: ExplanationContent;
+}
 
 export function acknowledgeCapture(requestId: number): Promise<boolean> {
   return invoke<boolean>(commands.acknowledgeCapture, { requestId });
@@ -44,7 +59,26 @@ export function dismissOverlay(requestId: number): Promise<boolean> {
 }
 
 export function retryCapture(requestId: number): Promise<boolean> {
-  return invoke(commands.retryCapture, { requestId });
+  return invoke<boolean>(commands.retryCapture, { requestId });
+}
+
+export function retranslateWithMode(
+  requestId: number,
+  mode: TranslationMode,
+): Promise<boolean> {
+  return invoke<boolean>(commands.retranslateWithMode, { requestId, mode });
+}
+
+export function beginOverlayDrag(requestId: number): Promise<boolean> {
+  return invoke<boolean>(commands.beginOverlayDrag, { requestId });
+}
+
+export function updateOverlayDrag(requestId: number): Promise<boolean> {
+  return invoke<boolean>(commands.updateOverlayDrag, { requestId });
+}
+
+export function endOverlayDrag(requestId: number): Promise<boolean> {
+  return invoke<boolean>(commands.endOverlayDrag, { requestId });
 }
 
 export function copyTranslation(text: string): Promise<void> {
@@ -61,7 +95,10 @@ export function explainTranslation(
   });
 }
 
-export function cancelExplanation(requestId: number, attemptId: number): Promise<boolean> {
+export function cancelExplanation(
+  requestId: number,
+  attemptId: number,
+): Promise<boolean> {
   return invoke<boolean>(commands.cancelExplanation, { requestId, attemptId });
 }
 
@@ -89,4 +126,15 @@ export function onOverlayDismissRequested(
   return listen<number>(events.dismissRequested, ({ payload }) => {
     handler(Number(payload));
   });
+}
+
+export function onExplanationStream(
+  handler: (payload: ExplanationStreamPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<ExplanationStreamPayload>(
+    events.explanationStream,
+    ({ payload }) => {
+      handler(payload);
+    },
+  );
 }

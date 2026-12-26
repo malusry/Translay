@@ -2,8 +2,12 @@ use super::model_backend::{
     alternate_model_backend, model_backend_is_available, tray_model_switch_label,
 };
 use crate::{
-    credential_store::CredentialStore, model_config::ModelConfigStore, models::ScreenRect,
-    overlay_manager::monitor_metrics, overlay_policy::scale_for_dpi,
+    credential_store::CredentialStore,
+    model_config::{ModelConfigStore, UiLanguage},
+    models::ScreenRect,
+    overlay_manager::monitor_metrics,
+    overlay_policy::scale_for_dpi,
+    translation::TranslationMode,
 };
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -13,16 +17,32 @@ use tauri::{
 };
 
 const WIDTH: i32 = 188;
-const HEIGHT: i32 = 160;
+const HEIGHT: i32 = 224;
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct MenuSnapshot {
     generation: u64,
     open: bool,
+    mode: TranslationMode,
+    language: UiLanguage,
     model_label: String,
     model_enabled: bool,
     selection_enabled: bool,
+}
+
+impl Default for MenuSnapshot {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            open: false,
+            mode: TranslationMode::Conversational,
+            language: UiLanguage::ZhCn,
+            model_label: String::new(),
+            model_enabled: false,
+            selection_enabled: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -215,7 +235,9 @@ fn show_on_window_thread(
         current.snapshot = MenuSnapshot {
             generation: current.snapshot.generation + 1,
             open: true,
-            model_label: tray_model_switch_label(config.backend).into(),
+            mode: config.mode,
+            language: config.language,
+            model_label: tray_model_switch_label(config.backend, config.language).into(),
             model_enabled,
             selection_enabled: config.selection_icon_enabled,
         };
@@ -380,7 +402,13 @@ pub(super) async fn tray_menu_action(
     authorize(&window)?;
     if !matches!(
         action.as_str(),
-        "settings" | "switch-model-backend" | "selection-icon" | "quit"
+        "mode-daily"
+            | "mode-study"
+            | "toggle-language"
+            | "settings"
+            | "switch-model-backend"
+            | "selection-icon"
+            | "quit"
     ) {
         return Err("未知菜单操作".into());
     }

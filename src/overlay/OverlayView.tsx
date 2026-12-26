@@ -1,41 +1,60 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { observeOverlayInteraction } from "./overlayInteraction";
+import { useSmoothStreamingText } from "./streamingPacer";
 import type {
   AnimationEventHandler,
   CSSProperties,
+  PointerEventHandler,
   RefObject,
 } from "react";
 
-import type { CapturePayload } from "../shared/types";
+import type { CapturePayload, UiLanguage } from "../shared/types";
+import { uiCopy } from "../shared/i18n";
 import {
   ExplanationPreviewPanel,
   type ExplanationPanelPhase,
 } from "./ExplanationPreviewPanel";
 import type { ExplanationLoadState } from "./explanationState";
 import { TranslationText } from "./TranslationText";
-import type { MotionPhase } from "./motionMachine";
+import type { MotionPhase, RevealMode } from "./motionMachine";
 import {
+  alternateTranslationMode,
+  canSwitchTranslationMode,
   contentText,
   conversationalToneNote,
+  isSelectionHint,
   shouldShowExplanationAction,
   statusText,
-  isSelectionHint,
 } from "./overlayState";
 import {
   CloseIcon,
   CopyIcon,
   ExplanationIcon,
+  PinIcon,
+  RetryIcon,
 } from "./OverlayIcons";
 
 interface OverlayViewProps {
   overlayRef: RefObject<HTMLElement | null>;
   payload: CapturePayload;
+  language?: UiLanguage;
   activeMotionPhase: MotionPhase;
+  revealMode?: RevealMode;
   motionStyle: CSSProperties;
   isCompact: boolean;
   isTranslated: boolean;
   isFailure: boolean;
   isLoading: boolean;
+  isStreaming?: boolean;
+  wasStreamed?: boolean;
+  streamSettled?: boolean;
+  surfaceHeightPinned?: boolean;
+  surfaceSettling?: boolean;
+  onStreamTypingComplete?: (requestId: number) => void;
+  fastReveal?: boolean;
+  pinned?: boolean;
+  modeSwitching?: boolean;
+  dragging?: boolean;
   copied: boolean;
   copyFailed: boolean;
   retryPending?: boolean;
@@ -52,6 +71,11 @@ interface OverlayViewProps {
   onHoveredChange: (hovered: boolean) => void;
   onSurfaceAnimationEnd: AnimationEventHandler<HTMLDivElement>;
   onCopy: () => void;
+  onTogglePin?: () => void;
+  onSwitchMode?: () => void;
+  onHeaderPointerDown?: PointerEventHandler<HTMLElement>;
+  onHeaderPointerMove?: PointerEventHandler<HTMLElement>;
+  onHeaderPointerUp?: PointerEventHandler<HTMLElement>;
   onToggleExplanation: () => void;
   onCloseExplanation: () => void;
   onCopyExplanation: () => void;
@@ -64,12 +88,24 @@ interface OverlayViewProps {
 export function OverlayView({
   overlayRef,
   payload,
+  language = "zh-CN",
   activeMotionPhase,
+  revealMode = "morph",
   motionStyle,
   isCompact,
   isTranslated,
   isFailure,
   isLoading,
+  isStreaming = false,
+  wasStreamed = false,
+  streamSettled = false,
+  surfaceHeightPinned = false,
+  surfaceSettling = false,
+  onStreamTypingComplete,
+  fastReveal = false,
+  pinned = false,
+  modeSwitching = false,
+  dragging = false,
   copied,
   copyFailed,
   retryPending = false,
@@ -82,6 +118,11 @@ export function OverlayView({
   onHoveredChange,
   onSurfaceAnimationEnd,
   onCopy,
+  onTogglePin,
+  onSwitchMode,
+  onHeaderPointerDown,
+  onHeaderPointerMove,
+  onHeaderPointerUp,
   onToggleExplanation,
   onCloseExplanation,
   onCopyExplanation,
@@ -101,15 +142,66 @@ export function OverlayView({
   const [slowRequestId, setSlowRequestId] = useState<number | null>(null);
   useEffect(() => {
     setSlowRequestId(null);
-    if (payload.phase !== "translating") return;
-    const timer = window.setTimeout(() => setSlowRequestId(payload.requestId), 8000);
+    if (payload.phase !== "translating" || isStreaming) return;
+    const timer = window.setTimeout(
+      () => setSlowRequestId(payload.requestId),
+      8000,
+    );
     return () => window.clearTimeout(timer);
-  }, [payload.requestId, payload.phase]);
-  const loadingLabel = payload.phase === "translating" && slowRequestId === payload.requestId
-    ? "仍在翻译" : statusText(payload);
+  }, [payload.requestId, payload.phase, isStreaming]);
+  const copy = uiCopy(language).overlay;
+  const loadingLabel =
+    payload.phase === "translating" &&
+    !isStreaming &&
+    slowRequestId === payload.requestId
+      ? copy.statusStillTranslating
+      : statusText(payload, language);
 
   const showExplanationAction = shouldShowExplanationAction(payload);
-  const translationContent = contentText(payload);
+  const translationContent = contentText(payload, language);
+  const { displayedText, isActivelyTyping } = useSmoothStreamingText({
+    requestId: payload.requestId,
+    text: translationContent,
+    streaming: isStreaming,
+    completed: payload.phase === "translated" && payload.success,
+    academic: payload.translationMode === "academic",
+  });
+  const liveTyping = isStreaming || isActivelyTyping;
+  const translationRef = useRef<HTMLElement | null>(null);
+  const userScrolledUpRef = useRef(false);
+
+  useEffect(() => {
+    userScrolledUpRef.current = false;
+  }, [payload.requestId]);
+
+  useEffect(() => {
+    if (
+      wasStreamed &&
+      payload.phase === "translated" &&
+      payload.success &&
+      !liveTyping
+    ) {
+      onStreamTypingComplete?.(payload.requestId);
+    }
+  }, [
+    liveTyping,
+    onStreamTypingComplete,
+    payload.phase,
+    payload.requestId,
+    payload.success,
+    wasStreamed,
+  ]);
+
+  // Gently follow newly streaming ink-tail text at the bottom unless the user scrolled up.
+  useLayoutEffect(() => {
+    if (!liveTyping) return;
+    const el = translationRef.current;
+    if (!el || userScrolledUpRef.current) return;
+    if (el.scrollHeight > el.clientHeight + 2) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [displayedText, liveTyping]);
+
   const toneNote = conversationalToneNote(payload);
   const explanationExpanded = explanationPhase !== "closed";
   const explanationPanelPhase: ExplanationPanelPhase | null =
@@ -118,6 +210,17 @@ export function OverlayView({
     explanationPhase === "closing"
       ? explanationPhase
       : null;
+
+  const canSwitchMode =
+    !retryPending &&
+    !modeSwitching &&
+    onSwitchMode !== undefined &&
+    canSwitchTranslationMode(payload);
+  const nextModeLabel =
+    alternateTranslationMode(payload.translationMode) === "academic"
+      ? copy.statusStudy
+      : copy.statusDaily;
+  const showContent = !isLoading || isStreaming;
 
   return (
     <main
@@ -133,10 +236,23 @@ export function OverlayView({
     >
       <section
         className={`overlay ${payload.phase} motion-${activeMotionPhase} ${
-          isCompact ? "compact" : ""
+          payload.translationMode === "academic" ? "mode-study" : "mode-daily"
+        } ${isCompact ? "compact" : ""} ${isStreaming ? "streaming" : ""} ${
+          pinned ? "pinned" : ""
         } ${showExplanationAction ? "has-explanation-action" : ""}`}
+        data-lang={language}
+        data-reveal-mode={revealMode}
+        data-stream-settled={streamSettled || undefined}
+        data-surface-height-pinned={surfaceHeightPinned || undefined}
+        data-surface-settling={surfaceSettling || undefined}
+        data-deferred-loading={
+          (isLoading && !isStreaming && payload.elapsedMs >= 240) || undefined
+        }
+        data-fast-reveal={
+          (fastReveal && activeMotionPhase === "settled") || undefined
+        }
         data-retry-layout={retainRetryLayout || undefined}
-        aria-label="翻译浮层"
+        aria-label={copy.ariaLabel}
       >
         <div
           className="overlay-surface"
@@ -151,13 +267,53 @@ export function OverlayView({
             </div>
           </div>
         )}
-        <header className="overlay-header">
-          <div className="status" data-status={showFailure && !retryPending ? "failed" : isLoading || retryPending ? "loading" : isTranslated ? (payload.translationMode === "academic" ? "study" : "daily") : "neutral"}>
+        <header
+          className={`overlay-header ${dragging ? "dragging" : ""}`}
+          data-draggable={payload.requestId > 0 || undefined}
+          onPointerDown={onHeaderPointerDown}
+          onPointerMove={onHeaderPointerMove}
+          onPointerUp={onHeaderPointerUp}
+          onPointerCancel={onHeaderPointerUp}
+        >
+          <div
+            className="status"
+            data-status={
+              showFailure && !retryPending && !modeSwitching
+                ? "failed"
+                : isLoading || retryPending || modeSwitching
+                  ? "loading"
+                  : isTranslated
+                    ? payload.translationMode === "academic"
+                      ? "study"
+                      : "daily"
+                    : "neutral"
+            }
+          >
             {(payload.phase === "capturing" ||
-              payload.phase === "translating" || showFailure) && (
+              payload.phase === "loadingModel" ||
+              payload.phase === "thinking" ||
+              payload.phase === "translating" ||
+              modeSwitching ||
+              showFailure) && (
               <span className="progress-dot" aria-hidden="true" />
             )}
-            <span>{retryPending ? "翻译中" : loadingLabel}</span>
+            {canSwitchMode && isTranslated ? (
+              <button
+                className="status-mode-button"
+                type="button"
+                onClick={onSwitchMode}
+                aria-label={copy.switchModeAria(loadingLabel, nextModeLabel)}
+                title={copy.switchModeTitle(nextModeLabel)}
+              >
+                <span>{loadingLabel}</span>
+              </button>
+            ) : (
+              <span>
+                {retryPending || modeSwitching
+                  ? copy.statusTranslating
+                  : loadingLabel}
+              </span>
+            )}
             {showFailure && (
               <button
                 className="overlay-icon-button retry-button"
@@ -167,10 +323,10 @@ export function OverlayView({
                 style={retryPending ? { visibility: "hidden" } : undefined}
                 aria-busy={retryPending}
                 onClick={onRetry}
-                aria-label="重新翻译"
-                title="重试翻译"
+                aria-label={copy.retryAria}
+                title={copy.retryTitle}
               >
-                <span className="retry-glyph" aria-hidden="true">↻</span>
+                <RetryIcon />
               </button>
             )}
           </div>
@@ -183,13 +339,33 @@ export function OverlayView({
                 type="button"
                 onClick={onToggleExplanation}
                 aria-label={
-                  explanationExpanded ? "收起详细解释" : "查看详细解释"
+                  explanationExpanded
+                    ? copy.explainCloseAria
+                    : copy.explainOpenAria
                 }
                 aria-expanded={explanationExpanded}
                 aria-controls="explanation-panel"
-                title={explanationExpanded ? "收起详细解释" : "详细解释"}
+                title={
+                  explanationExpanded
+                    ? copy.explainCloseAria
+                    : copy.explainTitle
+                }
               >
                 <ExplanationIcon />
+              </button>
+            )}
+            {isTranslated && onTogglePin && (
+              <button
+                className={`overlay-icon-button pin-button ${
+                  pinned ? "active" : ""
+                }`}
+                type="button"
+                onClick={onTogglePin}
+                aria-pressed={pinned}
+                aria-label={pinned ? copy.unpinAria : copy.pinAria}
+                title={pinned ? copy.unpinTitle : copy.pinTitle}
+              >
+                <PinIcon pinned={pinned} />
               </button>
             )}
             {isTranslated && (
@@ -200,9 +376,19 @@ export function OverlayView({
                 type="button"
                 onClick={onCopy}
                 aria-label={
-                  copied ? "已复制" : copyFailed ? "复制失败" : "复制译文"
+                  copied
+                    ? copy.copiedAria
+                    : copyFailed
+                      ? copy.copyFailedAria
+                      : copy.copyAria
                 }
-                title={copied ? "已复制" : copyFailed ? "复制失败" : "复制译文"}
+                title={
+                  copied
+                    ? copy.copiedAria
+                    : copyFailed
+                      ? copy.copyFailedAria
+                      : copy.copyAria
+                }
               >
                 <CopyIcon confirmed={copied} failed={copyFailed} />
               </button>
@@ -212,8 +398,8 @@ export function OverlayView({
                 className="overlay-icon-button close-button"
                 type="button"
                 onClick={onDismiss}
-                aria-label="关闭翻译"
-                title="关闭"
+                aria-label={copy.closeAria}
+                title={copy.closeTitle}
               >
                 <CloseIcon />
               </button>
@@ -221,27 +407,55 @@ export function OverlayView({
           </div>
         </header>
 
-        {!isLoading && (
+        {showContent && (
           <section
-            key={payload.phase}
-            className={`translation ${payload.success ? "" : "empty"}`}
-            aria-label={payload.success ? "翻译结果" : "翻译提示"}
+            ref={translationRef}
+            key={
+              isStreaming || payload.phase === "translated"
+                ? "result"
+                : payload.phase
+            }
+            className={`translation ${
+              payload.success || isStreaming ? "" : "empty"
+            } ${liveTyping ? "streaming" : ""}`}
+            aria-label={
+              payload.success || isStreaming ? copy.ariaResult : copy.ariaNotice
+            }
             dir="auto"
+            onScroll={(event) => {
+              if (!liveTyping) return;
+              const el = event.currentTarget;
+              const distanceFromBottom =
+                el.scrollHeight - el.scrollTop - el.clientHeight;
+              userScrolledUpRef.current = distanceFromBottom > 36;
+            }}
           >
-            {payload.phase === "translated" &&
-            payload.success ? (
-              <TranslationText text={translationContent} academic={payload.translationMode === "academic"} />
+            {(payload.phase === "translated" && payload.success) ||
+            isStreaming ? (
+              <TranslationText
+                text={displayedText}
+                academic={payload.translationMode === "academic"}
+                streaming={liveTyping || wasStreamed}
+                inkTail={liveTyping}
+                showStreamingOrb={liveTyping}
+              />
             ) : (
               translationContent
             )}
-            {toneNote && <p className="tone-note" aria-label="语气说明">{toneNote}</p>}
           </section>
+        )}
+
+        {showContent && toneNote && !liveTyping && (
+          <p className="tone-note" aria-label={copy.ariaToneNote}>
+            {toneNote}
+          </p>
         )}
       </section>
 
       {explanationPanelPhase && (
         <ExplanationPreviewPanel
           phase={explanationPanelPhase}
+          language={language}
           loadState={explanationLoadState}
           copied={explanationCopied}
           copyFailed={explanationCopyFailed}

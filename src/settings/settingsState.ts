@@ -1,11 +1,123 @@
 // Pure settings state helpers, kept separate from Tauri commands and React.
 import type {
   ConnectionTestResult,
+  GgufModelInfo,
+  GgufReasoningProfile,
+  LlamaRuntimeSnapshot,
+  LlamaServerInfo,
+  LocalLlamaConfig,
   ModelConfigView,
   SaveModelConfigInput,
+  UiLanguage,
 } from "./modelSettings";
+import { uiCopy } from "../shared/i18n";
 
 export type ConnectionHealth = "idle" | "working" | "success" | "error";
+
+export function defaultLocalLlamaConfig(): LocalLlamaConfig {
+  return {
+    serverPath: "",
+    sourceKind: "none",
+    sourcePath: "",
+    selectedModelPath: "",
+    gpuLayers: -1,
+    ctxSize: 4096,
+    idleUnloadMinutes: 0,
+    extraArgs: "",
+  };
+}
+
+export function defaultLlamaRuntimeSnapshot(): LlamaRuntimeSnapshot {
+  return {
+    phase: "stopped",
+    port: null,
+    activeModelPath: null,
+    activeModelName: null,
+    activeLaunchSignature: null,
+    accelerator: "",
+    errorKind: "none",
+    errorMessage: null,
+    logTail: [],
+  };
+}
+
+export function normalizeLocalPathKey(raw: string): string {
+  return raw.trim().replace(/\//g, "\\").toLowerCase();
+}
+
+export function localLlamaLaunchSignature(
+  server: LlamaServerInfo | null,
+  llama: LocalLlamaConfig,
+): string | null {
+  const serverPath = server?.path?.trim();
+  const modelPath = llama.selectedModelPath.trim();
+  if (!serverPath || !modelPath) return null;
+  return `${normalizeLocalPathKey(serverPath)}|${normalizeLocalPathKey(modelPath)}|${llama.gpuLayers}|${llama.ctxSize}|${llama.extraArgs.trim()}`;
+}
+
+export function isLlamaPendingRestart(
+  runtime: LlamaRuntimeSnapshot,
+  server: LlamaServerInfo | null,
+  llama: LocalLlamaConfig,
+): boolean {
+  if (runtime.phase !== "running" || !runtime.activeLaunchSignature) {
+    return false;
+  }
+  const next = localLlamaLaunchSignature(server, llama);
+  if (!next) return false;
+  return next !== runtime.activeLaunchSignature;
+}
+
+export function isLlamaModelChanged(
+  runtime: LlamaRuntimeSnapshot,
+  llama: LocalLlamaConfig,
+): boolean {
+  if (runtime.phase !== "running" || !runtime.activeModelPath) return false;
+  const selected = llama.selectedModelPath.trim();
+  if (!selected) return false;
+  return normalizeLocalPathKey(runtime.activeModelPath) !== normalizeLocalPathKey(selected);
+}
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${gb.toFixed(gb >= 10 ? 1 : 1)} GB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${Math.round(mb)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+export function fileBasename(rawPath: string): string {
+  const normalized = rawPath.trim().replace(/[\\/]+$/, "");
+  if (!normalized) return "";
+  const parts = normalized.split(/[\\/]/);
+  return parts[parts.length - 1] ?? normalized;
+}
+
+export function resolveSelectedGgufModel(
+  llama: LocalLlamaConfig,
+  singleModel: GgufModelInfo | null,
+  scannedModels: GgufModelInfo[],
+): GgufModelInfo | null {
+  const selected = llama.selectedModelPath.trim();
+  if (!selected) return null;
+  const key = normalizeLocalPathKey(selected);
+  if (singleModel && normalizeLocalPathKey(singleModel.path) === key) {
+    return singleModel;
+  }
+  return scannedModels.find((m) => normalizeLocalPathKey(m.path) === key) ?? null;
+}
+
+export function localModelDisplayName(
+  llama: LocalLlamaConfig,
+  singleModel: GgufModelInfo | null,
+  scannedModels: GgufModelInfo[],
+): string {
+  const resolved = resolveSelectedGgufModel(llama, singleModel, scannedModels);
+  if (resolved) return resolved.displayName;
+  const base = fileBasename(llama.selectedModelPath);
+  return base.replace(/\.gguf$/i, "");
+}
 
 export const apiProviderPresets = [
   {
@@ -180,9 +292,16 @@ export function applyProviderPreset(
   };
 }
 
-export function apiKeyLabelForPreset(preset: ProviderPreset): string {
+export function apiKeyLabelForPreset(
+  preset: ProviderPreset,
+  language: UiLanguage = "zh-CN",
+): string {
   if (preset === "custom") {
     return "API Key";
+  }
+  if (language === "en") {
+    if (preset === "zhipu") return "Zhipu API Key";
+    if (preset === "moonshot") return "Moonshot API Key";
   }
   return (
     apiProviderPresets.find((candidate) => candidate.id === preset)
@@ -237,10 +356,20 @@ export function applySavedProviderConfig(
   };
 }
 
-export function activeModelSummary(config: ModelConfigView): string {
+export function activeModelSummary(
+  config: ModelConfigView,
+  language: UiLanguage = "zh-CN",
+): string {
+  if (config.backend === "local" && config.localLlama?.selectedModelPath?.trim()) {
+    const base = fileBasename(config.localLlama.selectedModelPath).replace(
+      /\.gguf$/i,
+      "",
+    );
+    return base || uiCopy(language).settings.modelUnconfigured;
+  }
   const endpoint = config[config.backend];
   const model = endpoint.model.trim();
-  return model || "未配置模型";
+  return model || uiCopy(language).settings.modelUnconfigured;
 }
 
 export function isEditingActiveConfiguration(
@@ -275,14 +404,19 @@ export function draftSignature(input: SaveModelConfigInput): string {
 
 export function connectionFeedbackMessage(
   result: ConnectionTestResult,
+  language: UiLanguage = "zh-CN",
 ): string {
   if (result.success) {
-    return `连接成功 · ${result.elapsedMs} ms`;
+    return uiCopy(language).settings.connectedMs(result.elapsedMs);
   }
-  return connectionErrorMessage(result.message);
+  return connectionErrorMessage(result.message, language);
 }
 
-export function connectionErrorMessage(error: unknown): string {
+export function connectionErrorMessage(
+  error: unknown,
+  language: UiLanguage = "zh-CN",
+): string {
+  const copy = uiCopy(language).settings;
   let detail: string;
   if (error instanceof Error) {
     detail = error.message;
@@ -296,59 +430,108 @@ export function connectionErrorMessage(error: unknown): string {
     }
   }
   detail = detail.trim();
-  if (!detail) return "连接失败，未收到可用的错误信息";
+  if (!detail) return copy.connectionFailedEmpty;
 
   // Explain bare diagnostics only; preserve provider prose and full raw details.
   const http = /^HTTP\s+(\d{3})$/i.exec(detail);
   const httpHints: Record<string, string> = {
-    "401": "认证未通过，请检查 API Key",
-    "403": "服务拒绝访问，请检查模型权限",
-    "404": "服务地址或模型不存在，请检查配置",
-    "408": "服务响应超时",
-    "429": "请求受限，请稍后再试",
+    "401": copy.httpHints["401"],
+    "403": copy.httpHints["403"],
+    "404": copy.httpHints["404"],
+    "408": copy.httpHints["408"],
+    "429": copy.httpHints["429"],
   };
   const networkHints: Record<string, string> = {
-    ECONNREFUSED: "服务拒绝连接，请确认服务已启动及地址正确",
-    ENOTFOUND: "无法解析服务地址，请检查地址与网络",
-    ETIMEDOUT: "连接超时，请检查服务与网络",
+    ECONNREFUSED: copy.networkHints.ECONNREFUSED,
+    ENOTFOUND: copy.networkHints.ENOTFOUND,
+    ETIMEDOUT: copy.networkHints.ETIMEDOUT,
   };
   const hint = http
-    ? httpHints[http[1]] ?? (http[1].startsWith("5") ? "服务端暂时无法处理请求" : undefined)
+    ? httpHints[http[1]] ?? (http[1].startsWith("5") ? copy.httpHints.server : undefined)
     : networkHints[detail.toUpperCase()];
-  if (hint) return `连接失败 · ${hint}（${detail}）`;
-  return detail.startsWith("连接失败") ? detail : `连接失败 · ${detail}`;
+  if (hint) return copy.connectionFailedHint(hint, detail);
+  return detail.startsWith(copy.connectionFailedPrefix.trim())
+    ? detail
+    : `${copy.connectionFailedPrefix}${detail}`;
 }
 
 export function reasoningDescriptionForConfig(
   config: ModelConfigView,
+  language: UiLanguage = "zh-CN",
+  ggufProfile?: GgufReasoningProfile | null,
 ): string {
+  const r = uiCopy(language).settings.reasoning;
+  const academic = config.mode === "academic";
+
+  if (config.backend === "local" && ggufProfile) {
+    const levels = ggufProfile.effortLevels ?? [];
+    if (ggufProfile.canDisable) {
+      if (!config.reasoningEnabled) {
+        return r.exactOff;
+      }
+      if (!ggufProfile.supportsReasoningEffort) {
+        return r.exactOn;
+      }
+      if (academic) {
+        if (levels.includes("high")) return r.studyHighOn;
+        if (levels.includes("medium")) return r.minimumMediumOn;
+      }
+      return r.exactLowOn;
+    }
+    if (ggufProfile.supportsReasoningEffort) {
+      if (!config.reasoningEnabled) {
+        return r.minimumLowOff;
+      }
+      if (academic) {
+        if (levels.includes("high")) return r.studyHighOn;
+        if (levels.includes("medium")) return r.minimumMediumOn;
+        return r.exactLowOn;
+      }
+      return levels.includes("medium") ? r.minimumMediumOn : r.minimumHighOn;
+    }
+    if (ggufProfile.isFixedReasoning) {
+      return r.fixed;
+    }
+    return r.unavailable;
+  }
+
   const support = reasoningSupportForConfig(config);
+  const preset = providerPresetForConfig(config);
+  const usesBooleanSwitch =
+    preset === "deepseek" ||
+    preset === "anthropic" ||
+    preset === "zhipu" ||
+    (preset === "moonshot" && support === "exact");
+
   if (support === "exact") {
-    return config.reasoningEnabled
-      ? "当前模型支持按开关启用思考"
-      : "当前模型已关闭思考，将优先快速响应";
+    if (!config.reasoningEnabled) return r.exactOff;
+    if (usesBooleanSwitch) return r.exactOn;
+    return academic ? r.studyHighOn : r.exactLowOn;
   }
   if (support === "minimum") {
-    return config.reasoningEnabled
-      ? "当前模型已使用适中的思考强度"
-      : "该模型不能完全关闭，已降至最低思考";
+    if (!config.reasoningEnabled) return r.minimumOff;
+    return academic ? r.studyHighOn : r.minimumOn;
   }
   if (support === "fixed") {
-    return "该模型固定启用思考，无法通过接口关闭";
+    return r.fixed;
   }
   if (support === "unavailable") {
-    return "该模型没有可用的思考控制，将保持默认行为";
+    return r.unavailable;
   }
-  return config.reasoningEnabled
-    ? "将自动匹配模型的思考能力"
-    : "将尝试关闭思考，不兼容时保持模型默认行为";
+  return config.reasoningEnabled ? r.autoOn : r.autoOff;
 }
 
 export function reasoningSupportForConfig(
   config: ModelConfigView,
 ): ReasoningSupport {
   const endpoint = config[config.backend];
-  const model = endpoint.model.trim().toLowerCase();
+  const model = (
+    config.backend === "local" && config.localLlama?.selectedModelPath?.trim()
+      ? fileBasename(config.localLlama.selectedModelPath)
+      : endpoint.model
+  )
+    .trim()
+    .toLowerCase();
   const preset = providerPresetForConfig(config);
 
   if (preset === "deepseek") {
@@ -446,6 +629,8 @@ function isClaudeThinkingModel(model: string): boolean {
 function isFixedReasoningModel(model: string): boolean {
   return containsAny(model, [
     "gpt-oss",
+    "muse-glimmer",
+    "muse_glimmer",
     "deepseek-r1",
     "deepseek-reasoner",
     "kimi-k2.7-code",
@@ -460,6 +645,8 @@ function isRecognizedReasoningModel(model: string): boolean {
     containsAny(model, [
       "qwen3",
       "qwen-3",
+      "qwen4",
+      "qwen-4",
       "deepseek-v3.1",
       "deepseek-v4",
       "gemma-4",

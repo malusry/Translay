@@ -41,6 +41,27 @@ export function ExplanationIcon() {
   );
 }
 
+export function PinIcon({ pinned }: { pinned: boolean }) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      aria-hidden="true"
+      className={pinned ? "pin-icon pinned" : "pin-icon"}
+    >
+      <path d="M7.2 4.4h5.6l-.8 4.4 2.2 2v1.2H5.8v-1.2l2.2-2-.8-4.4Z" />
+      <path d="M10 12v4.6" />
+    </svg>
+  );
+}
+
+export function CollapseIcon() {
+  return (
+    <svg viewBox="0 0 20 20" aria-hidden="true">
+      <path d="m5.5 12.2 4.5-4.5 4.5 4.5" />
+    </svg>
+  );
+}
+
 export function CloseIcon() {
   return (
     <svg viewBox="0 0 20 20" aria-hidden="true">

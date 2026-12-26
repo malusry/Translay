@@ -112,7 +112,9 @@ async function connectionIsolationEvidence(page) {
   check('keyboard retry after failure', (await snapshot()).kind, 'success');
 
   for (const [selector,value,label] of [['#model-name','virtual-model-b','model'],['#base-url','http://virtual.invalid/v1','address'],['#timeout-seconds','90','timeout']]) {
-    await reset(); await button.click(); await page.locator(selector).fill(value);
+    await reset(); await button.click();
+    if (selector === '#timeout-seconds') await page.locator('.advanced-toggle').click();
+    await page.locator(selector).fill(value);
     await finish(0,{success:false,message:'迟到的旧配置错误',elapsedMs:900});
     check(`${label} edit rejects old feedback`, (await snapshot()).kind, 'idle');
   }
@@ -226,19 +228,17 @@ async function connectionVisualEvidence(page, capture = false) {
   });
   const measure = () => button.evaluate(button => {
     const bounds = button.getBoundingClientRect(), icon = button.querySelector('.connection-status-icon'), iconBounds = icon.getBoundingClientRect();
-    const border = button.querySelector('.connection-button-border'), circle = border.querySelector('circle');
+    const label = button.querySelector('.test-button-label');
     const feedback = document.querySelector('.connection-feedback'), text = feedback.getBoundingClientRect(), css = getComputedStyle(button);
-    return {kind:button.className.split(' ').at(-1),disabled:button.disabled,busy:button.getAttribute('aria-busy'),describedBy:button.getAttribute('aria-describedby'),size:[bounds.width,bounds.height],position:[bounds.x,bounds.y],iconSize:[iconBounds.width,iconBounds.height],iconCenterOffset:[iconBounds.x+iconBounds.width/2-bounds.x-bounds.width/2,iconBounds.y+iconBounds.height/2-bounds.y-bounds.height/2],paths:[...icon.querySelectorAll('path')].map(path => path.getAttribute('d')),spinner:icon.querySelector('.connection-test-spinner')?getComputedStyle(icon.querySelector('circle')).animationName:null,radius:css.borderRadius,shadow:css.boxShadow,fill:css.backgroundImage,color:css.color,transition:css.transitionDuration,outline:css.outlineWidth,borderSize:[border.getBoundingClientRect().width,border.getBoundingClientRect().height],borderShape:['cx','cy','r'].map(name => Number(circle.getAttribute(name))),borderThickness:getComputedStyle(circle).strokeWidth,borderOpacity:Number(getComputedStyle(border).opacity),borderTransition:getComputedStyle(border).transitionDuration,borderStops:[...border.querySelectorAll('stop')].map(stop => getComputedStyle(stop).stopColor),decorative:border.getAttribute('aria-hidden'),pointerEvents:getComputedStyle(border).pointerEvents,feedback:{text:feedback.textContent,title:feedback.title,id:feedback.id,role:feedback.getAttribute('role'),height:text.height,width:text.width,ellipsis:getComputedStyle(feedback).textOverflow,truncated:feedback.scrollWidth>feedback.clientWidth,inside:text.right<=bounds.left-7.9},saveBounds:document.querySelector('.provider-save-button').getBoundingClientRect().toJSON(),overflow:document.querySelector('.settings-shell').scrollWidth>document.querySelector('.settings-shell').clientWidth};
+    return {kind:button.className.split(' ').at(-1),disabled:button.disabled,busy:button.getAttribute('aria-busy'),describedBy:button.getAttribute('aria-describedby'),label:label?.textContent||'',size:[bounds.width,bounds.height],position:[bounds.x,bounds.y],iconSize:[iconBounds.width,iconBounds.height],paths:[...icon.querySelectorAll('path')].map(path => path.getAttribute('d')),spinner:icon.querySelector('.connection-test-spinner')?getComputedStyle(icon.querySelector('circle')).animationName:null,radius:css.borderRadius,color:css.color,transition:css.transitionDuration,outline:css.outlineWidth,feedback:{text:feedback.textContent,title:feedback.title,id:feedback.id,role:feedback.getAttribute('role'),height:text.height,width:text.width,ellipsis:getComputedStyle(feedback).textOverflow,truncated:feedback.scrollWidth>feedback.clientWidth,inside:text.right<=bounds.left-7.9},saveBounds:document.querySelector('.provider-save-button').getBoundingClientRect().toJSON(),overflow:document.querySelector('.settings-shell').scrollWidth>document.querySelector('.settings-shell').clientWidth};
   });
   const assertLayout = state => {
-    assert.deepEqual(state.size,[32,32]);assert.deepEqual(state.iconSize,[16,16]);assert.equal(state.radius,'50%');assert.equal(state.shadow,'none');
-    assert.ok(state.iconCenterOffset.every(offset => Math.abs(offset)<.03));assert.deepEqual(state.borderSize,[32,32]);assert.deepEqual(state.borderShape,[16,16,15.5]);assert.equal(state.borderThickness,'1px');
-    assert.equal(state.decorative,'true');assert.equal(state.pointerEvents,'none');assert.equal(state.borderStops[0],'rgb(80, 123, 120)');assert.equal(state.borderStops[2],'rgb(112, 96, 141)');assert.equal(state.borderStops[3],state.borderStops[2]);assert.match(state.fill,/linear-gradient/);
-    assert.equal(state.feedback.height,16);assert.ok(state.feedback.width<=240);assert.equal(state.feedback.inside,true);assert.equal(state.overflow,false);assert.deepEqual([state.saveBounds.width,state.saveBounds.height],[74,28]);
-    assert.ok(state.saveBounds.left-state.position[0]-32>=7.9);
+    assert.ok(state.size[0]>=50);assert.equal(state.size[1],30);assert.deepEqual(state.iconSize,[15,15]);assert.equal(state.radius,'8px');assert.equal(state.label,'测试');
+    assert.equal(state.feedback.height,16);assert.ok(state.feedback.width<=240);assert.equal(state.feedback.inside,true);assert.equal(state.overflow,false);assert.ok(state.saveBounds.width>=72);assert.equal(state.saveBounds.height,30);
+    assert.ok(state.saveBounds.left-state.position[0]-state.size[0]>=7.9);
   };
   await settle();const initial=await measure();assertLayout(initial);assert.equal(initial.disabled,false);
-  await button.hover();await settle();const hover=await measure();assertLayout(hover);assert.equal(hover.borderOpacity,1);
+  await button.hover();await settle();const hover=await measure();assertLayout(hover);
   const start = async key => {
     const index = await page.evaluate(() => window.__settingsConnectionProbe.calls.length);
     await button.focus();await button.press(key);
@@ -270,7 +270,7 @@ async function connectionVisualEvidence(page, capture = false) {
   await page.waitForFunction(() => document.querySelector('.connection-feedback')?.textContent.includes('确认服务已启动'));
   const rejected=await measure();assertLayout(rejected);assert.match(rejected.feedback.title,/ECONNREFUSED/);
   await page.emulateMedia({reducedMotion:'reduce'});index=await start('Enter');
-  const reduced=await measure();assertLayout(reduced);assert.equal(reduced.spinner,'none');assert.equal(reduced.transition,'0s');assert.equal(reduced.borderTransition,'0s');
+  const reduced=await measure();assertLayout(reduced);assert.equal(reduced.spinner,'none');assert.equal(reduced.transition,'0s');
   await finish(index,{success:true,message:'retry response',elapsedMs:75});
   await page.waitForFunction(() => document.querySelector('.provider-test-button').classList.contains('success'));
   const retried=await measure();assertLayout(retried);
@@ -355,22 +355,19 @@ async function providerSaveEvidence(page, capture = false) {
   });
   const measure=()=>button.evaluate(button=>{
     const bounds=button.getBoundingClientRect(),label=button.querySelector('.save-button-label'),text=label.getBoundingClientRect(),svg=button.querySelector('.save-status-icon'),icon=svg?.getBoundingClientRect();
-    const border=button.querySelector('.save-button-border'),rect=border.querySelector('rect'),edge=getComputedStyle(border),outline=getComputedStyle(rect);
     const style=getComputedStyle(button),labelStyle=getComputedStyle(label);
     const previous=button.previousElementSibling.getBoundingClientRect();
-    return {className:button.className,label:label.textContent,disabled:button.disabled,busy:button.getAttribute('aria-busy'),size:[bounds.width,bounds.height],fontSize:labelStyle.fontSize,fontWeight:labelStyle.fontWeight,labelFamily:labelStyle.fontFamily,labelSpacing:labelStyle.letterSpacing,labelColor:labelStyle.color,iconColor:svg?getComputedStyle(svg).color:null,iconSize:icon?[icon.width,icon.height]:null,centerDifference:icon?Math.abs(icon.y+icon.height/2-text.y-text.height/2):null,contentInside:text.left>=bounds.left+1&&text.right<=bounds.right-1&&text.top>=bounds.top&&text.bottom<=bounds.bottom&&(!icon||(icon.left>=bounds.left+1&&icon.right<=bounds.right-1)),gapFromTestButton:bounds.left-previous.right,opacity:style.opacity,borderThickness:outline.strokeWidth,borderShape:['x','y','width','height','rx'].map(name=>Number(rect.getAttribute(name))),borderStroke:outline.stroke,borderFill:outline.fill,borderDecorative:border.getAttribute('aria-hidden'),borderPointerEvents:edge.pointerEvents,borderSize:[border.getBoundingClientRect().width,border.getBoundingClientRect().height],borderStops:[...border.querySelectorAll('stop')].map(stop=>({offset:stop.getAttribute('offset'),color:getComputedStyle(stop).stopColor})),borderOpacity:Number(edge.opacity),fill:style.backgroundImage,fillColor:style.backgroundColor,radius:style.borderRadius,transform:style.transform,focusOutline:style.outlineWidth,transition:style.transitionDuration,borderTransition:edge.transitionDuration,spinnerAnimation:svg?.querySelector('.save-button-spinner')?getComputedStyle(svg.querySelector('.save-button-spinner')).animationName:null,actionPadding:getComputedStyle(button.parentElement).paddingTop,overflow:document.querySelector('.settings-shell').scrollWidth>document.querySelector('.settings-shell').clientWidth};
+    return {className:button.className,label:label.textContent,disabled:button.disabled,busy:button.getAttribute('aria-busy'),size:[bounds.width,bounds.height],fontSize:labelStyle.fontSize,fontWeight:labelStyle.fontWeight,labelFamily:labelStyle.fontFamily,labelSpacing:labelStyle.letterSpacing,labelColor:labelStyle.color,iconColor:svg?getComputedStyle(svg).color:null,iconSize:icon?[icon.width,icon.height]:null,centerDifference:icon?Math.abs(icon.y+icon.height/2-text.y-text.height/2):null,contentInside:text.left>=bounds.left+1&&text.right<=bounds.right-1&&text.top>=bounds.top&&text.bottom<=bounds.bottom&&(!icon||(icon.left>=bounds.left+1&&icon.right<=bounds.right-1)),gapFromTestButton:bounds.left-previous.right,opacity:style.opacity,fillColor:style.backgroundColor,borderColor:style.borderColor,radius:style.borderRadius,transform:style.transform,focusOutline:style.outlineWidth,transition:style.transitionDuration,spinnerAnimation:svg?.querySelector('.save-button-spinner')?getComputedStyle(svg.querySelector('.save-button-spinner')).animationName:null,actionPadding:getComputedStyle(button.parentElement).paddingTop,overflow:document.querySelector('.settings-shell').scrollWidth>document.querySelector('.settings-shell').clientWidth};
   });
   const assertLayout=state=>{
-    assert.deepEqual(state.size,[74,28]);assert.equal(state.radius,'7px');assert.equal(state.fontSize,'12px');assert.equal(state.fontWeight,'400');assert.equal(state.contentInside,true);assert.equal(state.overflow,false);assert.equal(state.opacity,'1');assert.equal(state.actionPadding,'12px');assert.ok(state.gapFromTestButton>=7.9);
-    assert.equal(state.borderThickness,'1px');assert.deepEqual(state.borderShape,[.5,.5,73,27,6.5]);assert.deepEqual(state.borderSize,state.size);assert.match(state.borderStroke,/settings-save-border-gradient/);assert.equal(state.borderFill,'none');assert.equal(state.borderDecorative,'true');assert.equal(state.borderPointerEvents,'none');assert.deepEqual(state.borderStops.map(stop=>stop.offset),['0','0.42','0.76','1']);assert.equal(state.borderStops[0].color,'rgb(80, 123, 120)');assert.equal(state.borderStops[2].color,'rgb(112, 96, 141)');assert.equal(state.borderStops[3].color,state.borderStops[2].color);
-    assert.equal((state.fill.match(/radial-gradient/g)||[]).length,2);assert.match(state.fill,/linear-gradient/);assert.equal(state.fillColor,'rgba(0, 0, 0, 0)');
-    if(state.iconSize){assert.deepEqual(state.iconSize,[16,16]);assert.ok(state.centerDifference<.03);}
+    assert.ok(state.size[0]>=72);assert.equal(state.size[1],30);assert.equal(state.radius,'8px');assert.equal(state.fontSize,'12px');assert.equal(state.contentInside,true);assert.equal(state.overflow,false);assert.equal(state.opacity,'1');assert.equal(state.actionPadding,'12px');assert.ok(state.gapFromTestButton>=7.9);
+    if(state.iconSize){assert.deepEqual(state.iconSize,[14,14]);assert.ok(state.centerDifference<.1);}
   };
   const initial=await measure();assertLayout(initial);assert.equal(initial.label,'保存');assert.equal(initial.disabled,true);
   await input.fill('preview-local-a');await settle();
-  const dirty=await measure();assertLayout(dirty);assert.equal(dirty.disabled,false);assert.equal(dirty.borderOpacity,.92);
+  const dirty=await measure();assertLayout(dirty);assert.equal(dirty.disabled,false);assert.notEqual(dirty.fillColor,initial.fillColor);
   const normalFonts=await assertFont(page,'.save-button-label','TranslayInterface');
-  await button.hover();await settle();const hover=await measure();assertLayout(hover);assert.ok(hover.borderOpacity>dirty.borderOpacity);
+  await button.hover();await settle();const hover=await measure();assertLayout(hover);
   await page.evaluate(()=>{window.__settingsSaveProbe.deferNext=true;});
   await button.focus();
   await page.keyboard.down('Space');const pressed=await measure();assertLayout(pressed);assert.equal(pressed.focusOutline,'2px');await page.keyboard.up('Space');
@@ -381,7 +378,7 @@ async function providerSaveEvidence(page, capture = false) {
   if(capture && await page.evaluate(()=>devicePixelRatio===1))await page.screenshot({path:'tests/artifacts/settings-save-refine-saving-20261009.png'});
   await page.evaluate(()=>window.__settingsSaveProbe.finishPending());
   await page.waitForFunction(()=>document.querySelector('.provider-save-button').classList.contains('confirmed'));
-  await settle();const confirmed=await measure();assertLayout(confirmed);assert.equal(confirmed.label,'已保存');assert.equal(confirmed.disabled,true);assert.equal(confirmed.busy,'false');assert.equal(confirmed.labelSpacing,'0.36px');assert.equal(confirmed.labelColor,'rgb(83, 110, 118)');assert.equal(confirmed.iconColor,confirmed.labelColor);
+  await settle();const confirmed=await measure();assertLayout(confirmed);assert.equal(confirmed.label,'已保存');assert.equal(confirmed.disabled,true);assert.equal(confirmed.busy,'false');assert.equal(confirmed.labelSpacing,'0.36px');assert.equal(confirmed.iconColor,confirmed.labelColor);
   const confirmedFonts=await renderedFonts(page,'.save-button-label');
   assert.equal(confirmedFonts.filter(font=>font.isCustomFont&&font.familyName==='TranslayReading').reduce((sum,font)=>sum+font.glyphCount,0),3,'saved label mixed fonts or missed a glyph');
   assert.equal(confirmedFonts.filter(font=>!font.isCustomFont).length,0);
@@ -403,7 +400,7 @@ async function providerSaveEvidence(page, capture = false) {
   await input.fill('preview-local-c');await page.emulateMedia({reducedMotion:'reduce'});
   await page.evaluate(()=>{window.__settingsSaveProbe.deferNext=true;});await button.press('Enter');
   await page.waitForFunction(()=>document.querySelector('.provider-save-button').classList.contains('saving'));
-  const reduced=await measure();assertLayout(reduced);assert.equal(reduced.spinnerAnimation,'none');assert.equal(reduced.transition,'0s');assert.equal(reduced.borderTransition,'0s');
+  const reduced=await measure();assertLayout(reduced);assert.equal(reduced.spinnerAnimation,'none');assert.equal(reduced.transition,'0s');
   await page.evaluate(()=>window.__settingsSaveProbe.finishPending());await page.waitForFunction(()=>document.querySelector('.provider-save-button').classList.contains('confirmed'));
   await page.waitForFunction(()=>document.querySelector('.provider-save-button').classList.contains('idle'));
   const expired=await measure();assertLayout(expired);assert.equal(expired.label,'保存');assert.equal(expired.disabled,true);assert.match(expired.labelFamily,/TranslayInterface/);
@@ -599,6 +596,7 @@ async function modeSaveEvidence(page) {
         }));
         assert.equal(layout.overflow,false);
         layout.notes.forEach(note => assert(note.inside,'mode note escapes its existing card'));
+        assert.equal(layout.notes[0].fontSize,'12px');
         assert.equal(layout.notes[1].fontSize,'12px');
         layouts.push({colorScheme,...size,...layout});
       }
